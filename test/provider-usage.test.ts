@@ -4,8 +4,7 @@ import {
   parseOpenCodeGoUsage,
   parseDeepSeekBalance,
   parseCodexUsage,
-  parseClaudeUsage,
-  parseKimiUsage,
+  parseClaudeUsage,  parseKimiUsage,
   parseZaiUsage,
   parseZhipuaiUsage,
   parseMiniMaxUsage,
@@ -25,10 +24,16 @@ import {
   DEVIN_PLUGIN_ID,
   DEVIN_API_FALLBACK_URL,
   collapsedSummary,
+  windowPacePercent,
+  paceMarkerIndex,
+  isOverPace,
   fetchOpenCodeGoUsage,
   fetchDeepSeekBalance,
   fetchCodexUsage,
   fetchCommandCodeUsage,
+  resolveCodexCliCredential,
+  codexCliAuthPath,
+  isCodexAuthError,
   checkProviderUsage,
   resolveProviderUsageConfig,
   USAGE_STAT_PROVIDER_IDS,
@@ -77,6 +82,57 @@ test("parseOpenCodeGoUsage returns [] for empty/malformed payload", () => {
   assert.deepEqual(parseOpenCodeGoUsage({ usage: null }), [])
 })
 
+test("parseOpenCodeGoUsage derives window starts for pace markers", () => {
+  const windows = parseOpenCodeGoUsage({
+    usage: {
+      rolling: { percent: 50, resetsAt: "2026-08-21T12:00:00.000Z" },
+      weekly: { percent: 50, resetsAt: "2026-08-24T00:00:00.000Z" },
+      monthly: { percent: 50, resetsAt: "2026-09-13T06:06:01.000Z" },
+    },
+  })
+  // rolling: 5h before reset, weekly: 7d before reset
+  assert.equal(windows[0].startsAt, "2026-08-21T07:00:00.000Z")
+  assert.equal(windows[1].startsAt, "2026-08-17T00:00:00.000Z")
+  // monthly: one calendar month before the billing reset
+  assert.equal(windows[2].startsAt, "2026-08-13T06:06:01.000Z")
+})
+
+test("parseOpenCodeGoUsage leaves startsAt unset without a reset time", () => {
+  const windows = parseOpenCodeGoUsage({ usage: { rolling: { percent: 10 } } })
+  assert.equal(windows.length, 1)
+  assert.equal(windows[0].startsAt, undefined)
+})
+
+test("windowPacePercent reports even-pace budget and clamps to the window", () => {
+  const win = { startsAt: "2026-08-01T00:00:00Z", resetsAt: "2026-08-31T00:00:00Z" }
+  assert.equal(windowPacePercent(win, Date.parse("2026-08-16T00:00:00Z")), 50)
+  assert.equal(windowPacePercent(win, Date.parse("2026-07-31T00:00:00Z")), 0)
+  assert.equal(windowPacePercent(win, Date.parse("2026-09-01T00:00:00Z")), 100)
+  assert.equal(windowPacePercent({ startsAt: null, resetsAt: win.resetsAt }, Date.now()), null)
+  assert.equal(windowPacePercent({ startsAt: win.resetsAt, resetsAt: win.resetsAt }, Date.now()), null)
+  assert.equal(windowPacePercent({ startsAt: "bad", resetsAt: win.resetsAt }, Date.now()), null)
+})
+
+test("paceMarkerIndex orients the marker for used and remaining modes", () => {
+  const win = { startsAt: "2026-08-01T00:00:00Z", resetsAt: "2026-08-31T00:00:00Z" }
+  const halfway = Date.parse("2026-08-16T00:00:00Z")
+  assert.equal(paceMarkerIndex(win, "used", 12, halfway), 6)
+  assert.equal(paceMarkerIndex(win, "remaining", 12, halfway), 6)
+  const early = Date.parse("2026-08-04T00:00:00Z") // 10% elapsed
+  assert.equal(paceMarkerIndex(win, "used", 12, early), 1)
+  assert.equal(paceMarkerIndex(win, "remaining", 12, early), 10)
+  assert.equal(paceMarkerIndex({ startsAt: null, resetsAt: win.resetsAt }, "used", 12, halfway), null)
+})
+
+test("isOverPace compares the used share against the even-pace budget", () => {
+  const win = { percent: 60, startsAt: "2026-08-01T00:00:00Z", resetsAt: "2026-08-31T00:00:00Z" }
+  const halfway = Date.parse("2026-08-16T00:00:00Z")
+  assert.equal(isOverPace(win, halfway), true)
+  assert.equal(isOverPace({ ...win, percent: 40 }, halfway), false)
+  assert.equal(isOverPace({ ...win, percent: 50 }, halfway), false)
+  assert.equal(isOverPace({ percent: 60, startsAt: null, resetsAt: win.resetsAt }, halfway), false)
+})
+
 test("parseDeepSeekBalance prefers USD over CNY", () => {
   const windows = parseDeepSeekBalance({
     is_available: true,
@@ -117,6 +173,9 @@ test("parseCodexUsage parses primary/secondary windows and credits", () => {
   assert.equal(windows[0].percent, 33.3)
   assert.equal(windows[1].label, "6h")
   assert.equal(windows[1].percent, 80)
+  // fixed-length windows expose starts for pace markers
+  assert.equal(windows[0].startsAt, "2026-08-21T11:00:00.000Z")
+  assert.equal(windows[1].startsAt, "2026-08-21T06:00:00.000Z")
   assert.equal(windows[2].label, "Credits")
   assert.equal(windows[2].valueLabel, "$1.50")
 })
@@ -228,6 +287,8 @@ test("parseCommandCodeUsage maps 5h, weekly, monthly, and plan data", () => {
   assert.deepEqual(parsed.windows.map(window => window.label), ["5h", "7d", "Monthly", "Credits"])
   assert.equal(parsed.windows[0].percent, 35)
   assert.equal(parsed.windows[1].percent, 31)
+  assert.equal(parsed.windows[0].startsAt, "2026-07-31T03:40:00.000Z")
+  assert.equal(parsed.windows[1].startsAt, "2026-07-25T16:00:00.000Z")
   assert.ok(Math.abs((parsed.windows[2].percent ?? 0) - (37.5 / 82.5) * 100) < 1e-9)
   assert.equal(parsed.windows[2].resetsAt, "2026-09-01T00:00:00.000Z")
   assert.equal(parsed.windows[3].valueLabel, "$45.00 left")
@@ -415,7 +476,9 @@ test("parseClaudeUsage extracts 5h/weekly windows and ignores monthly extras in 
   assert.equal(windows[0].label, "5h")
   assert.equal(windows[0].percent, 37.4)
   assert.equal(windows[1].label, "7d")
-  assert.equal(collapsedSummary(windows, "used"), "37%/5h 13%/7d")
+  assert.equal(windows[0].startsAt, "2026-08-23T13:00:00.000Z")
+  assert.equal(windows[1].startsAt, "2026-08-18T00:00:00.000Z")
+  assert.equal(collapsedSummary(windows, "used"), "37.4%/5h 12.5%/7d")
 })
 
 test("parseClaudeUsage falls back to legacy five_hour/seven_day and adds scoped models after aggregates", () => {
@@ -438,6 +501,8 @@ test("parseKimiUsage derives weekly + rate-limit windows from used or remaining"
   })
   assert.equal(windows.find(w => w.label === "Weekly")?.percent, 25)
   assert.equal(windows.find(w => w.label === "Rate Limit (5h)")?.percent, 75)
+  assert.equal(windows.find(w => w.label === "Weekly")?.startsAt, "2026-08-17T00:00:00.000Z")
+  assert.equal(windows.find(w => w.label === "Rate Limit (5h)")?.startsAt, "2026-08-23T15:00:00.000Z")
 })
 
 test("parseZaiUsage maps credit limits and MCP tools with plan label", () => {
@@ -455,6 +520,8 @@ test("parseZaiUsage maps credit limits and MCP tools with plan label", () => {
   assert.equal(windows[0].percent, 40.2)
   assert.equal(windows[1].label, "MCP Tools")
   assert.ok(windows[0].valueLabel?.includes("400"))
+  assert.equal(windows[0].startsAt, "2025-08-17T01:46:40.000Z")
+  assert.equal(windows[1].startsAt, undefined)
 })
 
 test("parseZhipuaiUsage maps Tokens + MCP Tools", () => {
@@ -476,6 +543,7 @@ test("parseMiniMaxUsage honors remaining-field semantics for the CN endpoint", (
       current_interval_usage_count: 30,
       current_weekly_total_count: 700,
       current_weekly_usage_count: 140,
+      start_time: 1756000000000,
       end_time: 1756000000000,
       weekly_end_time: 1758000000000,
     }],
@@ -483,6 +551,8 @@ test("parseMiniMaxUsage honors remaining-field semantics for the CN endpoint", (
   const used = parseMiniMaxUsage(base, false)
   assert.equal(used.find(w => w.label === "5h")?.percent, 30)
   assert.equal(used.find(w => w.label === "weekly")?.percent, 20)
+  assert.equal(used.find(w => w.label === "5h")?.startsAt, "2025-08-24T01:46:40.000Z")
+  assert.equal(used.find(w => w.label === "weekly")?.startsAt, "2025-09-09T05:20:00.000Z")
 
   const remaining = parseMiniMaxUsage(base, true)
   assert.equal(remaining.find(w => w.label === "5h")?.percent, 70)
@@ -606,8 +676,8 @@ test("collapsedSummary shows 5h/weekly pair and skips monthly/billing windows", 
     { label: "7d", percent: 34.6, resetsAt: null, valueLabel: null },
     { label: "Monthly", percent: 90, resetsAt: null, valueLabel: null },
   ]
-  assert.equal(collapsedSummary(windows, "used"), "12%/5h 35%/7d")
-  assert.equal(collapsedSummary(windows, "remaining"), "88%/5h 65%/7d")
+  assert.equal(collapsedSummary(windows, "used"), "12.0%/5h 34.6%/7d")
+  assert.equal(collapsedSummary(windows, "remaining"), "88.0%/5h 65.4%/7d")
 })
 
 test("collapsedSummary falls back gracefully per provider shape", () => {
@@ -615,7 +685,7 @@ test("collapsedSummary falls back gracefully per provider shape", () => {
     { label: "Rolling", percent: 5, resetsAt: null, valueLabel: null },
     { label: "Weekly", percent: 9, resetsAt: null, valueLabel: null },
     { label: "Monthly", percent: 77, resetsAt: null, valueLabel: null },
-  ], "used"), "5%/5h 9%/7d")
+  ], "used"), "5.0%/5h 9.0%/7d")
   assert.equal(collapsedSummary([{ label: "Balance", percent: null, resetsAt: null, valueLabel: "$5.00" }], "used"), "$5.00")
   assert.equal(collapsedSummary([], "used"), null)
   assert.equal(collapsedSummary(undefined, "used"), null)
@@ -623,7 +693,7 @@ test("collapsedSummary falls back gracefully per provider shape", () => {
   assert.equal(collapsedSummary([
     { label: "Tokens", percent: 44, resetsAt: null, valueLabel: null },
     { label: "MCP Tools", percent: 3, resetsAt: null, valueLabel: null },
-  ], "used"), "44%")
+  ], "used"), "44.0%")
 })
 
 // ── Ollama Cloud new-billing display ──
@@ -632,8 +702,8 @@ test("ollama collapsed summary shows remaining dollar valueLabel", () => {
   const windows = [
     { label: "Monthly", percent: 20.833, resetsAt: null, valueLabel: "$47.50 / $60.00 left" },
   ]
-  assert.equal(collapsedSummary(windows, "remaining"), "79%/47.5$")
-  assert.equal(collapsedSummary(windows, "used"), "21%/12.5$")
+  assert.equal(collapsedSummary(windows, "remaining"), "79.2%/47.5$")
+  assert.equal(collapsedSummary(windows, "used"), "20.8%/12.5$")
 })
 
 test("parseOllamaSettingsHtml monthly valueLabel carries remaining dollars", () => {
@@ -997,4 +1067,130 @@ test("checkProviderUsage devin end-to-end with temp credentials file (offline)",
     if (previous === undefined) delete process.env.XDG_CONFIG_HOME
     else process.env.XDG_CONFIG_HOME = previous
   }
+})
+
+// ── Codex CLI credential fallback (~/.codex/auth.json) ──
+
+test("resolveCodexCliCredential reads the nested Codex CLI shape", () => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-cli-"))
+  const file = join(dir, "auth.json")
+  writeFileSync(file, JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { id_token: "id", access_token: "cli-access-1", refresh_token: "rt", account_id: "acct-1" },
+    last_refresh: "2026-10-08T00:00:00Z",
+  }))
+  assert.deepEqual(resolveCodexCliCredential(file), { token: "cli-access-1", accountId: "acct-1" })
+})
+
+test("resolveCodexCliCredential tolerates the flat shape and missing account", () => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-flat-"))
+  const file = join(dir, "auth.json")
+  writeFileSync(file, JSON.stringify({ access_token: "flat-token" }))
+  assert.deepEqual(resolveCodexCliCredential(file), { token: "flat-token", accountId: null })
+})
+
+test("resolveCodexCliCredential ignores API-key-only and malformed files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-bad-"))
+  const apiKeyOnly = join(dir, "api.json")
+  writeFileSync(apiKeyOnly, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "at-secret" }))
+  assert.equal(resolveCodexCliCredential(apiKeyOnly), null)
+  const malformed = join(dir, "malformed.json")
+  writeFileSync(malformed, "not-json{{{")
+  assert.equal(resolveCodexCliCredential(malformed), null)
+  assert.equal(resolveCodexCliCredential(join(dir, "missing.json")), null)
+})
+
+test("codexCliAuthPath honors CODEX_HOME", () => {
+  const previous = process.env.CODEX_HOME
+  try {
+    process.env.CODEX_HOME = join(tmpdir(), "codex-home-test")
+    assert.equal(codexCliAuthPath(), join(tmpdir(), "codex-home-test", "auth.json"))
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+  }
+})
+
+test("isCodexAuthError flags auth rejections only", () => {
+  assert.equal(isCodexAuthError(new Error("Codex session expired — re-authenticate with OpenAI")), true)
+  assert.equal(isCodexAuthError(new Error("Codex API error: 401")), true)
+  assert.equal(isCodexAuthError(new Error("Codex API error: 403")), true)
+  assert.equal(isCodexAuthError(new Error("unauthorized")), true)
+  assert.equal(isCodexAuthError(new Error("Codex API error: 500")), false)
+  assert.equal(isCodexAuthError(new Error("Codex usage data could not be parsed")), false)
+})
+
+function codexTokenRouter(opencodeStatus: number, cliPayload: unknown) {
+  const calls: string[] = []
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const auth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "")
+    calls.push(auth)
+    if (auth === "Bearer opencode-token") {
+      return { ok: false, status: opencodeStatus, text: async () => "{}", json: async () => ({}) } as Response
+    }
+    return { ok: true, status: 200, json: async () => cliPayload, text: async () => "{}" } as Response
+  }) as unknown as typeof fetch
+  return { calls, fetchImpl }
+}
+
+test("codex falls back to the Codex CLI credential after an OpenCode 401", async () => {
+  let cliAccountHeader = ""
+  const { calls, fetchImpl: router } = codexTokenRouter(401, {
+    rate_limit: { primary_window: { used_percent: 11, limit_window_seconds: 18000 } },
+  })
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    if (String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "") === "Bearer cli-token") {
+      cliAccountHeader = String((init?.headers as Record<string, string> | undefined)?.["ChatGPT-Account-Id"] ?? "")
+    }
+    return router(url, init)
+  }) as unknown as typeof fetch
+  const result = await checkProviderUsage(
+    "codex",
+    fetchImpl,
+    fakeCredential("opencode-token", null),
+    () => ({ token: "cli-token", accountId: "cli-acct" }),
+  )
+  assert.equal(result.configured, true)
+  assert.equal(result.ok, true)
+  assert.equal(result.windows?.[0]?.percent, 11)
+  assert.deepEqual(calls, ["Bearer opencode-token", "Bearer cli-token"])
+  assert.equal(cliAccountHeader, "cli-acct")
+})
+
+test("codex uses the Codex CLI credential when no OpenCode credential exists", async () => {
+  const { calls, fetchImpl } = codexTokenRouter(401, {
+    rate_limit: { primary_window: { used_percent: 22, limit_window_seconds: 18000 } },
+  })
+  const result = await checkProviderUsage(
+    "codex",
+    fetchImpl,
+    fakeCredential(null),
+    () => ({ token: "cli-token", accountId: null }),
+  )
+  assert.equal(result.configured, true)
+  assert.equal(result.ok, true)
+  assert.equal(result.windows?.[0]?.percent, 22)
+  assert.deepEqual(calls, ["Bearer cli-token"])
+})
+
+test("codex reports not-configured when neither credential exists", async () => {
+  const result = await checkProviderUsage("codex", mockFetch(200, {}), fakeCredential(null), () => null)
+  assert.equal(result.configured, false)
+  assert.equal(result.ok, false)
+})
+
+test("codex does not retry with the CLI credential on non-auth errors", async () => {
+  let calls = 0
+  const fetchImpl = (async () => {
+    calls++
+    return { ok: false, status: 500, text: async () => "boom", json: async () => ({}) } as Response
+  }) as unknown as typeof fetch
+  const result = await checkProviderUsage(
+    "codex",
+    fetchImpl,
+    fakeCredential("opencode-token", null),
+    () => ({ token: "cli-token", accountId: null }),
+  )
+  assert.equal(result.ok, false)
+  assert.equal(calls, 1)
 })

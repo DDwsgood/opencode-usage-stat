@@ -33,17 +33,22 @@ function formatDuration(ms) {
   const s = Math.floor(ms % 6e4 / 1e3);
   return `${m}m ${s}s`;
 }
-function formatResetDuration(iso) {
+function formatResetDuration(iso, nowMs = Date.now(), maxUnits = 0) {
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) return iso;
-  const diff = d.getTime() - Date.now();
+  const diff = d.getTime() - nowMs;
   if (diff <= 0) return "now";
-  const mins = Math.round(diff / 6e4);
-  if (mins < 1) return "now";
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 48) return `${hours}h`;
-  return `${Math.round(hours / 24)}d`;
+  const seconds = Math.ceil(diff / 1e3);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor(minutes % 1440 / 60);
+  const mins = minutes % 60;
+  const parts = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  return (maxUnits > 0 ? parts.slice(0, maxUnits) : parts).join(" ");
 }
 function percentileSorted(sortedAsc, p) {
   if (sortedAsc.length === 0) return 0;
@@ -752,6 +757,7 @@ var zh = {
   showPerformance: "\u663E\u793A\u6027\u80FD\u6307\u6807",
   showPricing: "\u663E\u793A\u6A21\u578B\u5B9A\u4EF7",
   showTrend: "\u663E\u793A\u8D8B\u52BF\u6307\u793A\u5668",
+  showPace: "\u8FDB\u5EA6\u767E\u5206\u6BD4",
   language: "\u8BED\u8A00",
   auto: "\u81EA\u52A8",
   cmdTitleHtml: "HTML\u62A5\u544A",
@@ -770,6 +776,7 @@ var zh = {
   descShowPerformance: "\u5728\u4FA7\u8FB9\u680F\u663E\u793ATPS\u3001TTFT\u3001\u5EF6\u8FDF\u7B49\u6307\u6807",
   descShowPricing: "\u5728\u4FA7\u8FB9\u680F\u663E\u793A\u6210\u672C\u4F30\u7B97",
   descShowTrend: "\u5728\u4FA7\u8FB9\u680F\u663E\u793AToken\u7528\u91CF\u8D8B\u52BF",
+  descShowPace: "\u5728\u914D\u989D\u7528\u91CF\u884C\u663E\u793A\u9884\u7B97\u8FDB\u5EA6\u767E\u5206\u6BD4",
   settingsLanguage: "\u8BED\u8A00",
   descSettingsLanguage: "\u5207\u6362\u663E\u793A\u8BED\u8A00",
   settingsTitle: "Usage Stat \u8BBE\u7F6E",
@@ -848,6 +855,7 @@ var en = {
   showPerformance: "Show Performance",
   showPricing: "Show Pricing",
   showTrend: "Show Trend",
+  showPace: "Pace %",
   language: "Language",
   auto: "Auto",
   cmdTitleHtml: "HTML Report",
@@ -866,6 +874,7 @@ var en = {
   descShowPerformance: "Display TPS, TTFT, latency metrics in sidebar",
   descShowPricing: "Display cost estimates in sidebar",
   descShowTrend: "Display token usage trend in sidebar",
+  descShowPace: "Show the pace-marker percentage on provider usage rows",
   settingsLanguage: "Language",
   descSettingsLanguage: "Switch display language",
   settingsTitle: "Usage Stat Settings",
@@ -919,6 +928,8 @@ function t(key) {
 }
 
 // src/provider-usage-blocks.tsx
+import { spread as _$spread } from "@opentui/solid";
+import { mergeProps as _$mergeProps } from "@opentui/solid";
 import { effect as _$effect } from "@opentui/solid";
 import { createTextNode as _$createTextNode } from "@opentui/solid";
 import { insertNode as _$insertNode } from "@opentui/solid";
@@ -1293,9 +1304,25 @@ function windowSeconds(duration, unit) {
   if (unit === "TIME_UNIT_DAY") return d * 86400;
   return null;
 }
-function percentWindow(label, percent, resetMs, valueLabel = null) {
+function percentWindow(label, percent, resetMs, valueLabel = null, startOffsetSeconds = null) {
   const pctValue = toNumber(percent);
-  return { label, percent: pctValue != null ? clampPct(pctValue) : null, resetsAt: toResetTimestamp(resetMs), valueLabel };
+  const resetsAt = toResetTimestamp(resetMs);
+  const window = { label, percent: pctValue != null ? clampPct(pctValue) : null, resetsAt, valueLabel };
+  if (resetsAt && startOffsetSeconds != null) window.startsAt = shiftIsoTimestamp(resetsAt, -startOffsetSeconds);
+  return window;
+}
+function shiftIsoTimestamp(iso, seconds) {
+  return new Date(new Date(iso).getTime() + seconds * 1e3).toISOString();
+}
+function monthBefore(iso) {
+  const end = new Date(iso);
+  const day = end.getUTCDate();
+  const start = new Date(end);
+  start.setUTCDate(1);
+  start.setUTCMonth(start.getUTCMonth() - 1);
+  const lastDay = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate();
+  start.setUTCDate(Math.min(day, lastDay));
+  return start.toISOString();
 }
 var OPENCODE_GO_ALIASES = ["opencode-go", "opencode", "zen"];
 var OPENCODE_GO_ENV_KEYS = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"];
@@ -1305,23 +1332,28 @@ function parseOpenCodeGoUsage(payload) {
   if (!usage) return [];
   const out = [];
   const order = [
-    ["rolling", "Rolling"],
-    ["weekly", "Weekly"],
-    ["monthly", "Monthly"]
+    ["rolling", "Rolling", 5 * 3600],
+    ["weekly", "Weekly", 7 * 86400],
+    ["monthly", "Monthly", null]
+    // billing month: one calendar month back from reset
   ];
-  for (const [key, label] of order) {
+  for (const [key, label, windowSeconds2] of order) {
     const entry = asObject(usage[key]);
     if (!entry) continue;
     const percent = entry.percent;
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue;
     const resetsAt = typeof entry.resetsAt === "string" ? entry.resetsAt : null;
     if (resetsAt != null && !Number.isFinite(new Date(resetsAt).getTime())) continue;
-    out.push({
+    const window = {
       label,
       percent: clampPct(percent),
       resetsAt,
       valueLabel: `${percent.toFixed(1)}% used`
-    });
+    };
+    if (resetsAt) {
+      window.startsAt = windowSeconds2 != null ? shiftIsoTimestamp(resetsAt, -windowSeconds2) : monthBefore(resetsAt);
+    }
+    out.push(window);
   }
   return out;
 }
@@ -1402,7 +1434,8 @@ function parseCodexUsage(payload) {
       windowLabelFromSeconds(seconds),
       percent,
       primary.reset_at,
-      percent != null ? `${percent.toFixed(1)}% used` : null
+      percent != null ? `${percent.toFixed(1)}% used` : null,
+      seconds
     ));
   }
   const secondary = data.rate_limit?.secondary_window;
@@ -1413,7 +1446,8 @@ function parseCodexUsage(payload) {
       windowLabelFromSeconds(seconds),
       percent,
       secondary.reset_at,
-      percent != null ? `${percent.toFixed(1)}% used` : null
+      percent != null ? `${percent.toFixed(1)}% used` : null,
+      seconds
     ));
   }
   if (data.credits) {
@@ -1453,6 +1487,36 @@ async function fetchCodexUsage(accessToken, accountId, fetchImpl = fetch) {
   if (windows.length === 0) throw new Error("Codex usage data could not be parsed");
   return windows;
 }
+function codexCliAuthPath() {
+  const override = process.env.CODEX_HOME?.trim();
+  if (override) return join4(override, "auth.json");
+  return join4(homedir4(), ".codex", "auth.json");
+}
+function resolveCodexCliCredential(authPath = codexCliAuthPath()) {
+  try {
+    if (!existsSync4(authPath)) return null;
+    const raw = readFileSync4(authPath, "utf8").trim();
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object") return null;
+    const root = data;
+    const nested = root.tokens && typeof root.tokens === "object" ? root.tokens : null;
+    const token = nonEmptyString(
+      nested?.access_token ?? nested?.accessToken ?? root.access_token ?? root.accessToken
+    );
+    if (!token) return null;
+    const accountId = nonEmptyString(
+      nested?.account_id ?? nested?.accountId ?? nested?.accountID ?? root.account_id ?? root.accountId ?? root.accountID
+    );
+    return { token, accountId };
+  } catch {
+    return null;
+  }
+}
+function isCodexAuthError(err) {
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return /session expired|unauthorized|authenticate|401|403/i.test(message);
+}
 var CLAUDE_ALIASES = ["anthropic", "claude"];
 var CLAUDE_ENV_KEYS = [];
 var CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage";
@@ -1467,20 +1531,20 @@ function parseClaudeUsage(payload) {
     const percent = toNumber(item.percent);
     const resetAt = item.resets_at;
     if (item.kind === "session") {
-      out.push(percentWindow("5h", percent, resetAt));
+      out.push(percentWindow("5h", percent, resetAt, null, 5 * 3600));
     } else if (item.kind === "weekly_all") {
-      out.push(percentWindow("7d", percent, resetAt));
+      out.push(percentWindow("7d", percent, resetAt, null, 7 * 86400));
     } else if (item.kind === "weekly_scoped") {
       const scopeModel = asObject(asObject(item.scope)?.model);
       const model = nonEmptyString(scopeModel?.display_name ?? item.scope);
-      if (model) out.push(percentWindow(`7d \xB7 ${model}`, percent, resetAt));
+      if (model) out.push(percentWindow(`7d \xB7 ${model}`, percent, resetAt, null, 7 * 86400));
     }
   }
   if (!limits.length) {
     const fiveHour = asObject(data.five_hour);
     const sevenDay = asObject(data.seven_day);
-    if (fiveHour) out.push(percentWindow("5h", fiveHour.utilization, fiveHour.resets_at));
-    if (sevenDay) out.push(percentWindow("7d", sevenDay.utilization, sevenDay.resets_at));
+    if (fiveHour) out.push(percentWindow("5h", fiveHour.utilization, fiveHour.resets_at, null, 5 * 3600));
+    if (sevenDay) out.push(percentWindow("7d", sevenDay.utilization, sevenDay.resets_at, null, 7 * 86400));
   }
   const spend = asObject(data.spend);
   if (spend?.enabled === true) {
@@ -1537,7 +1601,7 @@ function parseKimiUsage(payload) {
   const out = [];
   const usage = asObject(data.usage);
   if (usage) {
-    out.push(percentWindow("Weekly", computeKimiUsedPercent(usage.limit, usage.used, usage.remaining), usage.resetTime));
+    out.push(percentWindow("Weekly", computeKimiUsedPercent(usage.limit, usage.used, usage.remaining), usage.resetTime, null, 7 * 86400));
   }
   const limits = Array.isArray(data.limits) ? data.limits : [];
   for (const raw of limits) {
@@ -1548,7 +1612,7 @@ function parseKimiUsage(payload) {
     const seconds = windowSeconds(win?.duration, win?.timeUnit);
     const rawLabel = windowLabel(win?.duration, win?.timeUnit);
     const label = seconds === 5 * 3600 ? `Rate Limit (${rawLabel})` : rawLabel;
-    out.push(percentWindow(label, computeKimiUsedPercent(detail?.limit, detail?.used, detail?.remaining), detail?.resetTime));
+    out.push(percentWindow(label, computeKimiUsedPercent(detail?.limit, detail?.used, detail?.remaining), detail?.resetTime, null, seconds));
   }
   return out.filter((w) => w.percent != null || w.resetsAt != null);
 }
@@ -1604,7 +1668,7 @@ function parseZaiStyleUsage(payload, options) {
     const type = limit?.type;
     if (type !== "TOKENS_LIMIT" && type !== "CREDIT_LIMIT") continue;
     const seconds = zaiWindowSeconds(limit);
-    windows.push(percentWindow(shortWindowLabel(seconds), limit.percentage, limit.nextResetTime, zaiCreditValueLabel(limit)));
+    windows.push(percentWindow(shortWindowLabel(seconds), limit.percentage, limit.nextResetTime, zaiCreditValueLabel(limit), seconds));
   }
   const mcp = limits.find((l) => l?.type === "TIME_LIMIT");
   if (mcp) {
@@ -1677,10 +1741,12 @@ function parseMiniMaxUsage(payload, usageFieldsAreRemaining) {
   const intervalPercent = pct(intervalValue, intervalTotal);
   const intervalStart = toNumber(model.start_time);
   const intervalEnd = toNumber(model.end_time);
-  out.push(percentWindow("5h", intervalPercent, intervalEnd, intervalPercent != null ? `${intervalPercent.toFixed(0)}% used` : null));
-  void intervalStart;
+  const intervalWindow = percentWindow("5h", intervalPercent, intervalEnd, intervalPercent != null ? `${intervalPercent.toFixed(0)}% used` : null);
+  const intervalStartIso = intervalStart != null ? toResetTimestamp(intervalStart) : null;
+  if (intervalStartIso) intervalWindow.startsAt = intervalStartIso;
+  out.push(intervalWindow);
   const weeklyPercent = pct(weeklyValue, weeklyTotal);
-  out.push(percentWindow("weekly", weeklyPercent, model.weekly_end_time, weeklyPercent != null ? `${weeklyPercent.toFixed(0)}% used` : null));
+  out.push(percentWindow("weekly", weeklyPercent, model.weekly_end_time, weeklyPercent != null ? `${weeklyPercent.toFixed(0)}% used` : null, 7 * 86400));
   void weeklyTotal;
   return out;
 }
@@ -2271,12 +2337,13 @@ function parseCommandCodeUsage(data) {
       const used = toNumber(limit?.used);
       const cap = toNumber(limit?.cap);
       if (used == null && cap == null) continue;
-      windows.push({
+      windows.push(percentWindow(
         label,
-        percent: used != null && cap != null && cap > 0 ? clampPct(used / cap * 100) : null,
-        resetsAt: toResetTimestamp(limit?.resetAt),
-        valueLabel: used != null && cap != null ? `${commandCodeMoney(used)} / ${commandCodeMoney(cap)}` : null
-      });
+        used != null && cap != null && cap > 0 ? used / cap * 100 : null,
+        limit?.resetAt,
+        used != null && cap != null ? `${commandCodeMoney(used)} / ${commandCodeMoney(cap)}` : null,
+        key === "fiveHour" ? 5 * 3600 : 7 * 86400
+      ));
     }
   }
   const creditParts = [balances?.monthlyCredits, balances?.purchasedCredits, balances?.freeCredits].map(toNumber).filter((value) => value !== null);
@@ -2487,7 +2554,7 @@ function collapsedSummary(windows, mode) {
   if (!windows || windows.length === 0) return null;
   const shown = (win) => {
     if (win.percent == null) return null;
-    return Math.round(mode === "remaining" ? 100 - win.percent : win.percent);
+    return (mode === "remaining" ? 100 - win.percent : win.percent).toFixed(1);
   };
   const isSessionWin = (label) => /(^|\b)(5h|session|rolling)\b/i.test(label);
   const isWeeklyWin = (label) => /(^|\b)(weekly|7d)\b/i.test(label);
@@ -2512,7 +2579,24 @@ function collapsedSummary(windows, mode) {
   if (firstPercent != null) return `${firstPercent}%`;
   return windows.find((w) => w.valueLabel)?.valueLabel ?? null;
 }
-async function checkProviderUsage(providerId, fetchImpl = fetch, getCredential = defaultCredentialResolver) {
+function windowPacePercent(win, nowMs = Date.now()) {
+  if (!win.startsAt || !win.resetsAt) return null;
+  const start = Date.parse(win.startsAt);
+  const end = Date.parse(win.resetsAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  return clampPct((nowMs - start) / (end - start) * 100);
+}
+function paceMarkerIndex(win, mode, width, nowMs = Date.now()) {
+  const pace = windowPacePercent(win, nowMs);
+  if (pace == null || width <= 0) return null;
+  const shown = mode === "remaining" ? 100 - pace : pace;
+  return Math.max(0, Math.min(width - 1, Math.floor(shown / 100 * width)));
+}
+function isOverPace(win, nowMs = Date.now()) {
+  const pace = windowPacePercent(win, nowMs);
+  return win.percent != null && pace != null && win.percent > pace;
+}
+async function checkProviderUsage(providerId, fetchImpl = fetch, getCredential = defaultCredentialResolver, getCodexCliCredential = resolveCodexCliCredential) {
   const spec = PROVIDERS.find((p) => p.id === providerId);
   if (!spec) return { providerId, providerName: providerId, configured: false, ok: false, status: "Unknown provider" };
   const finishError = (configured, message) => ({
@@ -2569,6 +2653,16 @@ async function checkProviderUsage(providerId, fetchImpl = fetch, getCredential =
     }
   }
   const secret = spec.id === "command-code" ? resolveCommandCodeCredential(resolved) : resolved.value;
+  if (!secret && spec.id === "codex") {
+    const cli = getCodexCliCredential();
+    if (!cli?.token) return finishError(false, "not configured");
+    try {
+      const windows = await fetchCodexUsage(cli.token, cli.accountId, fetchImpl);
+      return { providerId: spec.id, providerName: spec.name, configured: true, ok: true, status: summarize(spec.name, windows), windows };
+    } catch (err) {
+      return finishError(true, err instanceof Error ? err.message : "Request failed");
+    }
+  }
   if (!secret) {
     return finishError(false, "not configured");
   }
@@ -2582,9 +2676,31 @@ async function checkProviderUsage(providerId, fetchImpl = fetch, getCredential =
       case "deepseek":
         windows = await fetchDeepSeekBalance(secret, fetchImpl);
         break;
-      case "codex":
-        windows = await fetchCodexUsage(secret, resolved.accountId, fetchImpl);
+      case "codex": {
+        const candidates = [
+          { token: secret, accountId: resolved.accountId }
+        ];
+        const cli = getCodexCliCredential();
+        if (cli?.token && cli.token !== secret) {
+          candidates.push({ token: cli.token, accountId: cli.accountId ?? resolved.accountId });
+        }
+        let codexWindows = null;
+        let lastErr = null;
+        for (const candidate of candidates) {
+          try {
+            codexWindows = await fetchCodexUsage(candidate.token, candidate.accountId, fetchImpl);
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            const isLast = candidate === candidates[candidates.length - 1];
+            if (isLast || !isCodexAuthError(err)) throw err;
+          }
+        }
+        if (!codexWindows) throw lastErr;
+        windows = codexWindows;
         break;
+      }
       case "claude":
         windows = await fetchClaudeUsage(secret, fetchImpl);
         break;
@@ -2646,11 +2762,11 @@ function summarize(name, windows) {
   const first = windows[0];
   if (!first) return `${name} \u2014 no data`;
   if (first.valueLabel) {
-    if (first.resetsAt) return `${name} \u2014 ${first.valueLabel} \xB7 resets ${formatResetDuration(first.resetsAt)}`;
+    if (first.resetsAt) return `${name} \u2014 ${first.valueLabel} \u21BB ${formatResetDuration(first.resetsAt, Date.now(), 2)}`;
     return `${name} \u2014 ${first.valueLabel}`;
   }
   if (first.percent != null) {
-    const suffix = first.resetsAt ? ` \xB7 resets ${formatResetDuration(first.resetsAt)}` : "";
+    const suffix = first.resetsAt ? ` \u21BB ${formatResetDuration(first.resetsAt, Date.now(), 2)}` : "";
     return `${name} \u2014 ${first.percent.toFixed(0)}%${suffix}`;
   }
   return name;
@@ -3311,6 +3427,10 @@ var DEFAULT_SETTINGS = {
   showPerformance: true,
   showPricing: true,
   showTrend: true,
+  // Off by default: at ~31 usable row cells an inline readout makes the reset
+  // wrap at a different point per row (Monthly's label is longest), which
+  // renders ragged. The pace % is on hover instead; enable in /usage to try it.
+  showPace: false,
   providerUsageDisplay: "used",
   language: "auto"
 };
@@ -3323,6 +3443,7 @@ function optionsToSettings(options) {
       if (typeof cfg.sidebar.showPricing === "boolean") out.showPricing = cfg.sidebar.showPricing;
       if (typeof cfg.sidebar.showTrend === "boolean") out.showTrend = cfg.sidebar.showTrend;
     }
+    if (typeof cfg?.showPace === "boolean") out.showPace = cfg.showPace;
     if (cfg?.language === "zh" || cfg?.language === "en" || cfg?.language === "auto") out.language = cfg.language;
     if (cfg?.providerUsageDisplay === "used" || cfg?.providerUsageDisplay === "remaining") {
       out.providerUsageDisplay = cfg.providerUsageDisplay;
@@ -3343,7 +3464,7 @@ async function migrateLegacySettings(context) {
     const [settings, mutate] = getSettingsStore(context);
     const [legacy] = context.storage.store(LEGACY_KEY, { initial: {} });
     const patch = {};
-    for (const key of ["showPerformance", "showPricing", "showTrend", "providerUsageDisplay", "language"]) {
+    for (const key of ["showPerformance", "showPricing", "showTrend", "showPace", "providerUsageDisplay", "language"]) {
       const value = legacy?.[key];
       if (value !== void 0 && value !== null && settings[key] !== value && settings[key] === DEFAULT_SETTINGS[key]) {
         patch[key] = value;
@@ -3473,6 +3594,9 @@ function truncateToWidth(str2, width, ellipsis = "\u2026") {
   }
   return out + ellipsis;
 }
+function padEndToWidth(str2, width) {
+  return str2 + " ".repeat(Math.max(0, width - visualWidth(str2)));
+}
 function centerAlign(text2, width) {
   if (width <= 0) return "";
   const fitted = truncateToWidth(text2, width);
@@ -3521,15 +3645,11 @@ function distBarWidth(contentWidth, prefixWidth, suffix, showTrend) {
 }
 var PROVIDER_BAR_MIN = 5;
 var PROVIDER_BAR_MAX = 20;
-function providerRowLayout(contentWidth, label, suffix, reset, compactReset) {
-  const fixed = visualWidth(label) + visualWidth(suffix);
-  for (const r of reset ? [reset, compactReset, ""] : [""]) {
-    const bar = contentWidth - fixed - visualWidth(r);
-    if (bar >= PROVIDER_BAR_MIN || r === "") {
-      return { barWidth: clamp(bar, PROVIDER_BAR_MIN, PROVIDER_BAR_MAX), reset: r };
-    }
-  }
-  return { barWidth: PROVIDER_BAR_MIN, reset: "" };
+var PROVIDER_SUFFIX_USED = 7;
+var PROVIDER_SUFFIX_REMAINING = 12;
+var PROVIDER_SUFFIX_PACE = 6;
+function providerBarWidth(contentWidth, gutterWidth, suffixBudget) {
+  return clamp(contentWidth - gutterWidth - suffixBudget, PROVIDER_BAR_MIN, PROVIDER_BAR_MAX);
 }
 function providerHeaderFit(available, name, right) {
   const chrome = 4;
@@ -3543,17 +3663,86 @@ function usageLevel(usedPercent) {
   if (usedPercent >= 70) return "warn";
   return "ok";
 }
-function percentBar(percent, width) {
-  const p = Number.isFinite(percent) ? percent : 0;
-  const filled = Math.max(0, Math.min(width, Math.floor(p / 100 * width)));
-  return "\u2588".repeat(filled) + "\u2591".repeat(Math.max(0, width - filled));
-}
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, Math.floor(value)));
+}
+function solidBar(percent, width, markerIndex) {
+  const p = Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0;
+  const w = Math.max(0, Math.floor(width));
+  if (w === 0) return [];
+  const filledCells = Math.min(w, Math.floor(p / 100 * w));
+  const glyphAt = (i) => {
+    if (markerIndex != null && i === markerIndex) return "\u2502";
+    return "\u2588";
+  };
+  const kindAt = (i) => {
+    if (markerIndex != null && i === markerIndex) return "marker";
+    return i < filledCells ? "filled" : "empty";
+  };
+  const out = [];
+  let cur = "";
+  let curKind = null;
+  for (let i = 0; i < w; i++) {
+    const k = kindAt(i);
+    const g = glyphAt(i);
+    if (k === curKind) {
+      cur += g;
+    } else {
+      if (curKind != null) out.push({ text: cur, kind: curKind });
+      cur = g;
+      curKind = k;
+    }
+  }
+  if (curKind != null) out.push({ text: cur, kind: curKind });
+  return out;
 }
 
 // src/provider-usage-blocks.tsx
 var REFRESH_MS = 2 * 60 * 1e3;
+var TICK_MS = 1e3;
+var TWEEN_MS = 260;
+function createSmoothPercents() {
+  const [values, setValues] = createSignal({});
+  const pending = /* @__PURE__ */ new Map();
+  let timer = null;
+  const tick = () => {
+    const now = Date.now();
+    const out = {};
+    let running = false;
+    for (const [label, m] of pending) {
+      const t2 = Math.min(1, (now - m.start) / TWEEN_MS);
+      const eased = 1 - Math.pow(1 - t2, 3);
+      out[label] = t2 >= 1 ? m.target : m.from + (m.target - m.from) * eased;
+      if (t2 < 1) running = true;
+    }
+    setValues(out);
+    if (!running && timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+  return {
+    get: (label) => values()[label],
+    set: (label, target) => {
+      const prev = pending.get(label);
+      const from = prev ? values()[label] ?? target : target;
+      pending.set(label, {
+        from,
+        target,
+        start: Date.now()
+      });
+      if (!timer) timer = setInterval(tick, 16);
+      tick();
+    },
+    stop: () => {
+      pending.clear();
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    }
+  };
+}
 var PROVIDER_NAMES = Object.fromEntries(PROVIDERS.map((p) => [p.id, p.name]));
 var FALLBACK_COLOR = RGBA2.fromInts(80, 190, 255, 255);
 var PROVIDER_COLORS = {
@@ -3609,7 +3798,25 @@ function ProviderUsageBlocks(props) {
     settingsStore = store;
   } catch {
   }
-  const displayMode = () => settingsStore?.providerUsageDisplay === "remaining" ? "remaining" : "used";
+  const displayMode = () => {
+    const stored = settingsStore?.providerUsageDisplay;
+    if (stored === "remaining" || stored === "used") return stored;
+    try {
+      const fromOptions = optionsToSettings(context.options).providerUsageDisplay;
+      if (fromOptions === "remaining" || fromOptions === "used") return fromOptions;
+    } catch {
+    }
+    return DEFAULT_SETTINGS.providerUsageDisplay;
+  };
+  const showPace = () => {
+    if (settingsStore?.showPace !== void 0) return settingsStore.showPace === true;
+    try {
+      const fromOptions = optionsToSettings(context.options).showPace;
+      if (typeof fromOptions === "boolean") return fromOptions;
+    } catch {
+    }
+    return DEFAULT_SETTINGS.showPace;
+  };
   const isCollapsed = (id) => {
     const override = localCollapse()[id];
     if (override !== void 0) return override;
@@ -3683,6 +3890,7 @@ function ProviderUsageBlocks(props) {
     loading: false,
     result: null
   })));
+  const [nowMs, setNowMs] = createSignal(Date.now());
   const droidFamily = () => {
     const sessionID = props.sessionID ?? "";
     if (!sessionID) return [];
@@ -3790,6 +3998,9 @@ function ProviderUsageBlocks(props) {
         void refreshOne(id);
       }, REFRESH_MS));
     }
+    timers.push(setInterval(() => {
+      setNowMs(Date.now());
+    }, TICK_MS));
     if (gateEnabled) {
       timers.push(setInterval(() => {
         void refreshPluginGate();
@@ -3869,6 +4080,28 @@ function ProviderUsageBlocks(props) {
             return status.startsWith(prefix) ? status.slice(prefix.length) : status;
           };
           const header = () => providerHeaderFit(panelWidth() - HEADER_INSET, PROVIDER_NAMES[state.id] ?? state.id, headerText());
+          const displayLabel = (raw) => {
+            if (state.id === "droid") {
+              const g = /^(Standard|Core) · (5h|weekly|monthly)$/.exec(raw);
+              if (g) return g[2].charAt(0).toUpperCase() + g[2].slice(1);
+            }
+            return raw;
+          };
+          const labelWidth = () => {
+            let m = 0;
+            for (const w of state.result?.windows ?? []) m = Math.max(m, visualWidth(`${displayLabel(w.label)}: `));
+            return m;
+          };
+          const suffixBudget = () => (displayMode() === "remaining" ? PROVIDER_SUFFIX_REMAINING : PROVIDER_SUFFIX_USED) + (showPace() ? PROVIDER_SUFFIX_PACE : 0);
+          const minContentWidth = () => panelWidth() - BODY_INSET - (state.id === "droid" ? 1 : 0);
+          const barWidth = () => providerBarWidth(minContentWidth(), labelWidth(), suffixBudget());
+          const smooth = createSmoothPercents();
+          createEffect(() => {
+            for (const w of state.result?.windows ?? []) {
+              if (w.percent != null) smooth.set(w.label, w.percent);
+            }
+          });
+          onCleanup(() => smooth.stop());
           return (() => {
             var _el$2 = _$createElement("box"), _el$3 = _$createElement("box"), _el$4 = _$createElement("text"), _el$5 = _$createElement("span"), _el$6 = _$createTextNode(` `), _el$7 = _$createElement("span"), _el$8 = _$createElement("text");
             _$insertNode(_el$2, _el$3);
@@ -3955,131 +4188,194 @@ function ProviderUsageBlocks(props) {
                         const windowLabel2 = droidGroup ? droidGroup[2].charAt(0).toUpperCase() + droidGroup[2].slice(1) : win.label;
                         const isDollarPool = DOLLAR_POOL_LABEL.test(win.valueLabel ?? "");
                         const label = windowLabel2 ? windowLabel2 + ": " : "";
+                        const paddedLabel = () => padEndToWidth(label, labelWidth());
                         const contentWidth = () => panelWidth() - BODY_INSET - (droidGroup ? 1 : 0);
                         const winColor = () => levelColor(usageLevel(win.percent));
+                        const paceColor = () => isOverPace(win, nowMs()) ? redColor() : greenColor();
+                        const paceShown = () => {
+                          const pace = windowPacePercent(win, nowMs());
+                          return pace == null ? null : displayMode() === "remaining" ? 100 - pace : pace;
+                        };
+                        const [hover, setHover] = createSignal(false);
+                        const rowMouse = {
+                          onMouseOver: () => setHover(true),
+                          onMouseOut: () => setHover(false)
+                        };
                         function renderWindow() {
                           if (win.percent != null) {
-                            const shownPercent = () => displayMode() === "remaining" ? 100 - win.percent : win.percent;
-                            const percentSuffix = () => ` ${Math.round(shownPercent())}%${displayMode() === "remaining" ? ` ${t("left")}` : ""}`;
-                            const layout = () => {
-                              const reset = !isDollarPool && win.resetsAt ? formatResetDuration(win.resetsAt) : "";
-                              return providerRowLayout(contentWidth(), label, percentSuffix(), reset ? ` \xB7 ${t("providerResets")} ${reset}` : "", reset ? ` \xB7 ${reset}` : "");
+                            const shownPercent = () => {
+                              const smoothed = smooth.get(win.label);
+                              const pct2 = smoothed != null ? smoothed : win.percent;
+                              return displayMode() === "remaining" ? 100 - pct2 : pct2;
                             };
+                            const percentSuffix = () => ` ${shownPercent().toFixed(1)}%${displayMode() === "remaining" ? ` ${t("left")}` : ""}`;
+                            const paceSuffix = () => showPace() && paceShown() != null ? ` \u2502${Math.round(paceShown())}%` : "";
+                            const line1Pace = () => paceSuffix();
+                            const resetText = () => win.resetsAt ? formatResetDuration(win.resetsAt, nowMs(), 2) : "";
+                            const hoverText = () => {
+                              const pace = paceShown();
+                              return pace != null ? `\u2502${Math.round(pace)}%` : "";
+                            };
+                            const markerIdx = () => paceMarkerIndex(win, displayMode(), barWidth(), nowMs());
+                            const parts = () => solidBar(shownPercent(), barWidth(), markerIdx());
+                            const resetLine = () => {
+                              if (hover()) return hoverText() || (win.resetsAt ? `\u21BB ${resetText()}` : "");
+                              if (!win.resetsAt) return "";
+                              return truncateToWidth(`\u21BB ${resetText()}`, Math.max(0, contentWidth() - labelWidth()));
+                            };
+                            const renderBar = () => _$createComponent(For, {
+                              get each() {
+                                return parts();
+                              },
+                              children: (part) => (() => {
+                                var _el$13 = _$createElement("span");
+                                _$insert(_el$13, () => part.text);
+                                _$effect((_$p) => _$setProp(_el$13, "style", {
+                                  fg: part.kind === "filled" ? winColor() : part.kind === "marker" ? paceColor() : dimColor()
+                                }, _$p));
+                                return _el$13;
+                              })()
+                            });
                             const poolCredits = isDollarPool ? displayMode() === "remaining" ? dollarPoolRemaining(win.valueLabel) : Math.max(0, totalDollars(win.valueLabel) - (dollarPoolRemaining(win.valueLabel) ?? 0)) : null;
                             const poolAllowance = isDollarPool ? totalDollars(win.valueLabel) : null;
                             return _$createComponent(Show, {
                               when: !isDollarPool,
                               get fallback() {
                                 return (() => {
-                                  var _el$15 = _$createElement("box"), _el$16 = _$createElement("text"), _el$17 = _$createElement("span"), _el$18 = _$createElement("text"), _el$19 = _$createElement("span");
-                                  _$insertNode(_el$15, _el$16);
-                                  _$insertNode(_el$15, _el$18);
-                                  _$setProp(_el$15, "flexDirection", "column");
-                                  _$insertNode(_el$16, _el$17);
-                                  _$insert(_el$16, label, _el$17);
-                                  _$insert(_el$17, () => percentBar(shownPercent(), layout().barWidth), null);
-                                  _$insert(_el$17, percentSuffix, null);
+                                  var _el$18 = _$createElement("box"), _el$19 = _$createElement("text"), _el$20 = _$createElement("span"), _el$21 = _$createElement("text"), _el$22 = _$createElement("span");
                                   _$insertNode(_el$18, _el$19);
-                                  _$insert(_el$19, () => `${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`);
+                                  _$insertNode(_el$18, _el$21);
+                                  _$setProp(_el$18, "flexDirection", "column");
+                                  _$insertNode(_el$19, _el$20);
+                                  _$setProp(_el$19, "wrapMode", "none");
+                                  _$spread(_el$19, _$mergeProps({
+                                    get fg() {
+                                      return mutedColor();
+                                    }
+                                  }, rowMouse), true);
+                                  _$insert(_el$19, paddedLabel, _el$20);
+                                  _$insert(_el$19, renderBar, _el$20);
+                                  _$insert(_el$20, percentSuffix);
+                                  _$insertNode(_el$21, _el$22);
+                                  _$setProp(_el$21, "wrapMode", "none");
+                                  _$insert(_el$21, () => " ".repeat(labelWidth()), _el$22);
+                                  _$insert(_el$22, () => truncateToWidth(`${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`, Math.max(1, contentWidth() - labelWidth())));
                                   _$effect((_p$) => {
-                                    var _v$7 = mutedColor(), _v$8 = {
+                                    var _v$5 = {
                                       fg: winColor()
-                                    }, _v$9 = {
+                                    }, _v$6 = dimColor(), _v$7 = {
                                       fg: winColor()
                                     };
-                                    _v$7 !== _p$.e && (_p$.e = _$setProp(_el$16, "fg", _v$7, _p$.e));
-                                    _v$8 !== _p$.t && (_p$.t = _$setProp(_el$17, "style", _v$8, _p$.t));
-                                    _v$9 !== _p$.a && (_p$.a = _$setProp(_el$19, "style", _v$9, _p$.a));
+                                    _v$5 !== _p$.e && (_p$.e = _$setProp(_el$20, "style", _v$5, _p$.e));
+                                    _v$6 !== _p$.t && (_p$.t = _$setProp(_el$21, "fg", _v$6, _p$.t));
+                                    _v$7 !== _p$.a && (_p$.a = _$setProp(_el$22, "style", _v$7, _p$.a));
                                     return _p$;
                                   }, {
                                     e: void 0,
                                     t: void 0,
                                     a: void 0
                                   });
-                                  return _el$15;
+                                  return _el$18;
                                 })();
                               },
                               get children() {
-                                var _el$13 = _$createElement("text"), _el$14 = _$createElement("span");
-                                _$insertNode(_el$13, _el$14);
-                                _$insert(_el$13, label, _el$14);
-                                _$insert(_el$14, () => percentBar(shownPercent(), layout().barWidth), null);
-                                _$insert(_el$14, percentSuffix, null);
-                                _$insert(_el$13, (() => {
-                                  var _c$ = _$memo(() => !!layout().reset);
+                                var _el$14 = _$createElement("box"), _el$15 = _$createElement("text"), _el$16 = _$createElement("span");
+                                _$insertNode(_el$14, _el$15);
+                                _$setProp(_el$14, "flexDirection", "column");
+                                _$insertNode(_el$15, _el$16);
+                                _$setProp(_el$15, "wrapMode", "none");
+                                _$spread(_el$15, _$mergeProps({
+                                  get fg() {
+                                    return mutedColor();
+                                  }
+                                }, rowMouse), true);
+                                _$insert(_el$15, paddedLabel, _el$16);
+                                _$insert(_el$15, renderBar, _el$16);
+                                _$insert(_el$16, percentSuffix);
+                                _$insert(_el$15, (() => {
+                                  var _c$ = _$memo(() => !!line1Pace());
                                   return () => _c$() ? (() => {
-                                    var _el$20 = _$createElement("span");
-                                    _$insert(_el$20, () => layout().reset);
-                                    _$effect((_$p) => _$setProp(_el$20, "style", {
+                                    var _el$23 = _$createElement("span");
+                                    _$insert(_el$23, line1Pace);
+                                    _$effect((_$p) => _$setProp(_el$23, "style", {
                                       fg: dimColor()
                                     }, _$p));
-                                    return _el$20;
+                                    return _el$23;
                                   })() : null;
                                 })(), null);
-                                _$effect((_p$) => {
-                                  var _v$5 = mutedColor(), _v$6 = {
-                                    fg: winColor()
-                                  };
-                                  _v$5 !== _p$.e && (_p$.e = _$setProp(_el$13, "fg", _v$5, _p$.e));
-                                  _v$6 !== _p$.t && (_p$.t = _$setProp(_el$14, "style", _v$6, _p$.t));
-                                  return _p$;
-                                }, {
-                                  e: void 0,
-                                  t: void 0
-                                });
-                                return _el$13;
+                                _$insert(_el$14, _$createComponent(Show, {
+                                  get when() {
+                                    return resetLine();
+                                  },
+                                  get children() {
+                                    var _el$17 = _$createElement("text");
+                                    _$setProp(_el$17, "wrapMode", "none");
+                                    _$spread(_el$17, _$mergeProps({
+                                      get fg() {
+                                        return dimColor();
+                                      }
+                                    }, rowMouse), true);
+                                    _$insert(_el$17, () => " ".repeat(labelWidth()), null);
+                                    _$insert(_el$17, resetLine, null);
+                                    return _el$17;
+                                  }
+                                }), null);
+                                _$effect((_$p) => _$setProp(_el$16, "style", {
+                                  fg: winColor()
+                                }, _$p));
+                                return _el$14;
                               }
                             });
                           }
                           if (win.valueLabel) {
                             return (() => {
-                              var _el$21 = _$createElement("text"), _el$22 = _$createElement("span");
-                              _$insertNode(_el$21, _el$22);
-                              _$insert(_el$21, label, _el$22);
-                              _$insert(_el$22, () => truncateToWidth(win.valueLabel, Math.max(1, contentWidth() - visualWidth(label))));
+                              var _el$24 = _$createElement("text"), _el$25 = _$createElement("span");
+                              _$insertNode(_el$24, _el$25);
+                              _$insert(_el$24, () => padEndToWidth(label, labelWidth()), _el$25);
+                              _$insert(_el$25, () => truncateToWidth(win.valueLabel, Math.max(1, contentWidth() - labelWidth())));
                               _$effect((_p$) => {
-                                var _v$0 = mutedColor(), _v$1 = {
+                                var _v$8 = mutedColor(), _v$9 = {
                                   fg: greenColor()
                                 };
-                                _v$0 !== _p$.e && (_p$.e = _$setProp(_el$21, "fg", _v$0, _p$.e));
-                                _v$1 !== _p$.t && (_p$.t = _$setProp(_el$22, "style", _v$1, _p$.t));
+                                _v$8 !== _p$.e && (_p$.e = _$setProp(_el$24, "fg", _v$8, _p$.e));
+                                _v$9 !== _p$.t && (_p$.t = _$setProp(_el$25, "style", _v$9, _p$.t));
                                 return _p$;
                               }, {
                                 e: void 0,
                                 t: void 0
                               });
-                              return _el$21;
+                              return _el$24;
                             })();
                           }
                           return (() => {
-                            var _el$23 = _$createElement("text"), _el$24 = _$createTextNode(`\u2014`);
-                            _$insertNode(_el$23, _el$24);
-                            _$insert(_el$23, label, _el$24);
-                            _$effect((_$p) => _$setProp(_el$23, "fg", mutedColor(), _$p));
-                            return _el$23;
+                            var _el$26 = _$createElement("text"), _el$27 = _$createTextNode(`\u2014`);
+                            _$insertNode(_el$26, _el$27);
+                            _$insert(_el$26, () => padEndToWidth(label, labelWidth()), _el$27);
+                            _$effect((_$p) => _$setProp(_el$26, "fg", mutedColor(), _$p));
+                            return _el$26;
                           })();
                         }
                         if (droidGroup) {
                           return (() => {
-                            var _el$25 = _$createElement("box"), _el$28 = _$createElement("box");
-                            _$insertNode(_el$25, _el$28);
-                            _$setProp(_el$25, "flexDirection", "column");
-                            _$insert(_el$25, _$createComponent(Show, {
+                            var _el$28 = _$createElement("box"), _el$31 = _$createElement("box");
+                            _$insertNode(_el$28, _el$31);
+                            _$setProp(_el$28, "flexDirection", "column");
+                            _$insert(_el$28, _$createComponent(Show, {
                               get when() {
                                 return !state.result?.windows?.[index() - 1]?.label.startsWith(`${droidGroup[1]} \xB7 `);
                               },
                               get children() {
-                                var _el$26 = _$createElement("text"), _el$27 = _$createTextNode(`:`);
-                                _$insertNode(_el$26, _el$27);
-                                _$insert(_el$26, () => droidGroup[1], _el$27);
-                                _$effect((_$p) => _$setProp(_el$26, "fg", mutedColor(), _$p));
-                                return _el$26;
+                                var _el$29 = _$createElement("text"), _el$30 = _$createTextNode(`:`);
+                                _$insertNode(_el$29, _el$30);
+                                _$insert(_el$29, () => droidGroup[1], _el$30);
+                                _$effect((_$p) => _$setProp(_el$29, "fg", mutedColor(), _$p));
+                                return _el$29;
                               }
-                            }), _el$28);
-                            _$setProp(_el$28, "flexDirection", "column");
-                            _$setProp(_el$28, "paddingLeft", 1);
-                            _$insert(_el$28, renderWindow);
-                            return _el$25;
+                            }), _el$31);
+                            _$setProp(_el$31, "flexDirection", "column");
+                            _$setProp(_el$31, "paddingLeft", 1);
+                            _$insert(_el$31, renderWindow);
+                            return _el$28;
                           })();
                         }
                         return renderWindow();
@@ -8717,6 +9013,10 @@ async function showSettingsDialog(context) {
       title: `${cfg.showTrend ? "\u2713 " : "  "}${t("showTrend")}`,
       value: "showTrend",
       description: t("descShowTrend")
+    }, {
+      title: `${cfg.showPace ? "\u2713 " : "  "}${t("showPace")}`,
+      value: "showPace",
+      description: t("descShowPace")
     }, {
       title: `${t("settingsDisplayMode")}: ${displayLabel} \u25B8`,
       value: "providerUsageDisplay",

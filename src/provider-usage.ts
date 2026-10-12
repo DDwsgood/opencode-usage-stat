@@ -48,6 +48,8 @@ export interface UsageWindow {
   percent: number | null
   resetsAt: string | null
   valueLabel: string | null
+  /** Window start when the API/plan defines one; enables on-pace budget markers. */
+  startsAt?: string | null
 }
 
 export interface ProviderUsageResult {
@@ -172,9 +174,29 @@ function windowSeconds(duration: unknown, unit: unknown): number | null {
   return null
 }
 
-function percentWindow(label: string, percent: unknown, resetMs: unknown, valueLabel: string | null = null): UsageWindow {
+function percentWindow(label: string, percent: unknown, resetMs: unknown, valueLabel: string | null = null, startOffsetSeconds: number | null = null): UsageWindow {
   const pctValue = toNumber(percent)
-  return { label, percent: pctValue != null ? clampPct(pctValue) : null, resetsAt: toResetTimestamp(resetMs), valueLabel }
+  const resetsAt = toResetTimestamp(resetMs)
+  const window: UsageWindow = { label, percent: pctValue != null ? clampPct(pctValue) : null, resetsAt, valueLabel }
+  if (resetsAt && startOffsetSeconds != null) window.startsAt = shiftIsoTimestamp(resetsAt, -startOffsetSeconds)
+  return window
+}
+
+/** Shift an ISO instant by a signed number of seconds. */
+function shiftIsoTimestamp(iso: string, seconds: number): string {
+  return new Date(new Date(iso).getTime() + seconds * 1000).toISOString()
+}
+
+/** Instant one calendar month before an ISO instant (billing-cycle windows). */
+function monthBefore(iso: string): string {
+  const end = new Date(iso)
+  const day = end.getUTCDate()
+  const start = new Date(end)
+  start.setUTCDate(1) // avoid month-end rollover while shifting the month
+  start.setUTCMonth(start.getUTCMonth() - 1)
+  const lastDay = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate()
+  start.setUTCDate(Math.min(day, lastDay))
+  return start.toISOString()
 }
 
 // ── OpenCode Go ──
@@ -192,24 +214,28 @@ export function parseOpenCodeGoUsage(payload: unknown): UsageWindow[] {
   const usage = asObject(asObject(payload)?.usage)
   if (!usage) return []
   const out: UsageWindow[] = []
-  const order: Array<[string, string]> = [
-    ["rolling", "Rolling"],
-    ["weekly", "Weekly"],
-    ["monthly", "Monthly"],
+  const order: Array<[string, string, number | null]> = [
+    ["rolling", "Rolling", 5 * 3600],
+    ["weekly", "Weekly", 7 * 86400],
+    ["monthly", "Monthly", null], // billing month: one calendar month back from reset
   ]
-  for (const [key, label] of order) {
+  for (const [key, label, windowSeconds] of order) {
     const entry = asObject(usage[key])
     if (!entry) continue
     const percent = entry.percent
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue
     const resetsAt = typeof entry.resetsAt === "string" ? entry.resetsAt : null
     if (resetsAt != null && !Number.isFinite(new Date(resetsAt).getTime())) continue
-    out.push({
+    const window: UsageWindow = {
       label,
       percent: clampPct(percent),
       resetsAt,
       valueLabel: `${percent.toFixed(1)}% used`,
-    })
+    }
+    if (resetsAt) {
+      window.startsAt = windowSeconds != null ? shiftIsoTimestamp(resetsAt, -windowSeconds) : monthBefore(resetsAt)
+    }
+    out.push(window)
   }
   return out
 }
@@ -313,14 +339,14 @@ export function parseCodexUsage(payload: unknown): UsageWindow[] {
     const percent = toNumber(primary.used_percent)
     const seconds = toNumber(primary.limit_window_seconds)
     out.push(percentWindow(windowLabelFromSeconds(seconds), percent, primary.reset_at,
-      percent != null ? `${percent.toFixed(1)}% used` : null))
+      percent != null ? `${percent.toFixed(1)}% used` : null, seconds))
   }
   const secondary = data.rate_limit?.secondary_window
   if (secondary) {
     const percent = toNumber(secondary.used_percent)
     const seconds = toNumber(secondary.limit_window_seconds)
     out.push(percentWindow(windowLabelFromSeconds(seconds), percent, secondary.reset_at,
-      percent != null ? `${percent.toFixed(1)}% used` : null))
+      percent != null ? `${percent.toFixed(1)}% used` : null, seconds))
   }
   if (data.credits) {
     const balance = toNumber(data.credits.balance)
@@ -357,6 +383,56 @@ export async function fetchCodexUsage(accessToken: string, accountId: string | n
   return windows
 }
 
+export interface CodexCliCredential {
+  token: string
+  accountId: string | null
+}
+
+/** Codex CLI auth file (~/.codex/auth.json, honoring CODEX_HOME). Never throws. */
+export function codexCliAuthPath(): string {
+  const override = process.env.CODEX_HOME?.trim()
+  if (override) return join(override, "auth.json")
+  return join(homedir(), ".codex", "auth.json")
+}
+
+/**
+ * Read the Codex CLI's own OAuth credential ({ tokens: { access_token,
+ * account_id } }, tolerating flat { access_token, account_id } shapes).
+ * API-key-only files (`OPENAI_API_KEY` without an access token) are ignored:
+ * plain API keys cannot query the ChatGPT wham/usage endpoint. Secrets are
+ * never logged — callers receive the token in memory only.
+ */
+export function resolveCodexCliCredential(authPath: string = codexCliAuthPath()): CodexCliCredential | null {
+  try {
+    if (!existsSync(authPath)) return null
+    const raw = readFileSync(authPath, "utf8").trim()
+    if (!raw) return null
+    const data = JSON.parse(raw)
+    if (!data || typeof data !== "object") return null
+    const root = data as Record<string, unknown>
+    const nested = root.tokens && typeof root.tokens === "object"
+      ? root.tokens as Record<string, unknown>
+      : null
+    const token = nonEmptyString(
+      nested?.access_token ?? nested?.accessToken ?? root.access_token ?? root.accessToken,
+    )
+    if (!token) return null
+    const accountId = nonEmptyString(
+      nested?.account_id ?? nested?.accountId ?? nested?.accountID
+        ?? root.account_id ?? root.accountId ?? root.accountID,
+    )
+    return { token, accountId }
+  } catch {
+    return null
+  }
+}
+
+/** True when an error looks like a wham/usage auth rejection (worth retrying with the other credential). */
+export function isCodexAuthError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err ?? "")
+  return /session expired|unauthorized|authenticate|401|403/i.test(message)
+}
+
 // ── Claude Pro / Max ──
 
 export const CLAUDE_ALIASES = ["anthropic", "claude"]
@@ -387,20 +463,20 @@ export function parseClaudeUsage(payload: unknown): UsageWindow[] {
     const percent = toNumber(item.percent)
     const resetAt = item.resets_at
     if (item.kind === "session") {
-      out.push(percentWindow("5h", percent, resetAt))
+      out.push(percentWindow("5h", percent, resetAt, null, 5 * 3600))
     } else if (item.kind === "weekly_all") {
-      out.push(percentWindow("7d", percent, resetAt))
+      out.push(percentWindow("7d", percent, resetAt, null, 7 * 86400))
     } else if (item.kind === "weekly_scoped") {
       const scopeModel = asObject(asObject(item.scope)?.model)
       const model = nonEmptyString(scopeModel?.display_name ?? item.scope)
-      if (model) out.push(percentWindow(`7d · ${model}`, percent, resetAt))
+      if (model) out.push(percentWindow(`7d · ${model}`, percent, resetAt, null, 7 * 86400))
     }
   }
   if (!limits.length) {
     const fiveHour = asObject(data.five_hour)
     const sevenDay = asObject(data.seven_day)
-    if (fiveHour) out.push(percentWindow("5h", fiveHour.utilization, fiveHour.resets_at))
-    if (sevenDay) out.push(percentWindow("7d", sevenDay.utilization, sevenDay.resets_at))
+    if (fiveHour) out.push(percentWindow("5h", fiveHour.utilization, fiveHour.resets_at, null, 5 * 3600))
+    if (sevenDay) out.push(percentWindow("7d", sevenDay.utilization, sevenDay.resets_at, null, 7 * 86400))
   }
   const spend = asObject(data.spend)
   if (spend?.enabled === true) {
@@ -461,7 +537,7 @@ export function parseKimiUsage(payload: unknown): UsageWindow[] {
   const out: UsageWindow[] = []
   const usage = asObject(data.usage)
   if (usage) {
-    out.push(percentWindow("Weekly", computeKimiUsedPercent(usage.limit, usage.used, usage.remaining), usage.resetTime))
+    out.push(percentWindow("Weekly", computeKimiUsedPercent(usage.limit, usage.used, usage.remaining), usage.resetTime, null, 7 * 86400))
   }
   const limits = Array.isArray(data.limits) ? data.limits : []
   for (const raw of limits) {
@@ -472,7 +548,7 @@ export function parseKimiUsage(payload: unknown): UsageWindow[] {
     const seconds = windowSeconds(win?.duration, win?.timeUnit)
     const rawLabel = windowLabel(win?.duration, win?.timeUnit)
     const label = seconds === 5 * 3600 ? `Rate Limit (${rawLabel})` : rawLabel
-    out.push(percentWindow(label, computeKimiUsedPercent(detail?.limit, detail?.used, detail?.remaining), detail?.resetTime))
+    out.push(percentWindow(label, computeKimiUsedPercent(detail?.limit, detail?.used, detail?.remaining), detail?.resetTime, null, seconds))
   }
   return out.filter(w => w.percent != null || w.resetsAt != null)
 }
@@ -542,7 +618,7 @@ function parseZaiStyleUsage(payload: unknown, options: { tokensLabel: string }):
     const type = limit?.type
     if (type !== "TOKENS_LIMIT" && type !== "CREDIT_LIMIT") continue
     const seconds = zaiWindowSeconds(limit)
-    windows.push(percentWindow(shortWindowLabel(seconds), limit.percentage, limit.nextResetTime, zaiCreditValueLabel(limit)))
+    windows.push(percentWindow(shortWindowLabel(seconds), limit.percentage, limit.nextResetTime, zaiCreditValueLabel(limit), seconds))
   }
   const mcp = limits.find(l => l?.type === "TIME_LIMIT")
   if (mcp) {
@@ -629,10 +705,12 @@ export function parseMiniMaxUsage(payload: unknown, usageFieldsAreRemaining: boo
   const intervalPercent = pct(intervalValue, intervalTotal)
   const intervalStart = toNumber(model.start_time)
   const intervalEnd = toNumber(model.end_time)
-  out.push(percentWindow("5h", intervalPercent, intervalEnd, intervalPercent != null ? `${intervalPercent.toFixed(0)}% used` : null))
-  void intervalStart
+  const intervalWindow = percentWindow("5h", intervalPercent, intervalEnd, intervalPercent != null ? `${intervalPercent.toFixed(0)}% used` : null)
+  const intervalStartIso = intervalStart != null ? toResetTimestamp(intervalStart) : null
+  if (intervalStartIso) intervalWindow.startsAt = intervalStartIso
+  out.push(intervalWindow)
   const weeklyPercent = pct(weeklyValue, weeklyTotal)
-  out.push(percentWindow("weekly", weeklyPercent, model.weekly_end_time, weeklyPercent != null ? `${weeklyPercent.toFixed(0)}% used` : null))
+  out.push(percentWindow("weekly", weeklyPercent, model.weekly_end_time, weeklyPercent != null ? `${weeklyPercent.toFixed(0)}% used` : null, 7 * 86400))
   void weeklyTotal
   return out
 }
@@ -1341,12 +1419,13 @@ export function parseCommandCodeUsage(data: CommandCodeUsageData): { windows: Us
       const used = toNumber(limit?.used)
       const cap = toNumber(limit?.cap)
       if (used == null && cap == null) continue
-      windows.push({
+      windows.push(percentWindow(
         label,
-        percent: used != null && cap != null && cap > 0 ? clampPct((used / cap) * 100) : null,
-        resetsAt: toResetTimestamp(limit?.resetAt),
-        valueLabel: used != null && cap != null ? `${commandCodeMoney(used)} / ${commandCodeMoney(cap)}` : null,
-      })
+        used != null && cap != null && cap > 0 ? (used / cap) * 100 : null,
+        limit?.resetAt,
+        used != null && cap != null ? `${commandCodeMoney(used)} / ${commandCodeMoney(cap)}` : null,
+        key === "fiveHour" ? 5 * 3600 : 7 * 86400,
+      ))
     }
   }
 
@@ -1669,9 +1748,9 @@ export function worstUsagePercent(windows: UsageWindow[] | undefined | null): nu
  */
 export function collapsedSummary(windows: UsageWindow[] | undefined, mode: UsageDisplayMode): string | null {
   if (!windows || windows.length === 0) return null
-  const shown = (win: UsageWindow): number | null => {
+  const shown = (win: UsageWindow): string | null => {
     if (win.percent == null) return null
-    return Math.round(mode === "remaining" ? 100 - win.percent : win.percent)
+    return (mode === "remaining" ? 100 - win.percent : win.percent).toFixed(1)
   }
   const isSessionWin = (label: string): boolean => /(^|\b)(5h|session|rolling)\b/i.test(label)
   const isWeeklyWin = (label: string): boolean => /(^|\b)(weekly|7d)\b/i.test(label)
@@ -1700,6 +1779,42 @@ export function collapsedSummary(windows: UsageWindow[] | undefined, mode: Usage
 }
 
 /**
+ * On-pace used percentage (0-100) for a window with known start and reset:
+ * the share of the quota even pacing would have spent by `nowMs`.
+ * Null when the window bounds are missing or invalid.
+ */
+export function windowPacePercent(win: Pick<UsageWindow, "startsAt" | "resetsAt">, nowMs: number = Date.now()): number | null {
+  if (!win.startsAt || !win.resetsAt) return null
+  const start = Date.parse(win.startsAt)
+  const end = Date.parse(win.resetsAt)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null
+  return clampPct(((nowMs - start) / (end - start)) * 100)
+}
+
+/**
+ * Marker cell index (0-based) for the pace position inside a bar of `width`
+ * cells, oriented to the displayed percentage (used vs remaining).
+ * Null when the window has no pace data.
+ */
+export function paceMarkerIndex(
+  win: Pick<UsageWindow, "startsAt" | "resetsAt">,
+  mode: UsageDisplayMode,
+  width: number,
+  nowMs: number = Date.now(),
+): number | null {
+  const pace = windowPacePercent(win, nowMs)
+  if (pace == null || width <= 0) return null
+  const shown = mode === "remaining" ? 100 - pace : pace
+  return Math.max(0, Math.min(width - 1, Math.floor((shown / 100) * width)))
+}
+
+/** True when the window's used share has moved past its even-pace budget. */
+export function isOverPace(win: Pick<UsageWindow, "percent" | "startsAt" | "resetsAt">, nowMs: number = Date.now()): boolean {
+  const pace = windowPacePercent(win, nowMs)
+  return win.percent != null && pace != null && win.percent > pace
+}
+
+/**
  * Resolve secret (kept private) and fetch provider usage.
  * `getCredential` is injectable for tests (defaults to the real resolver).
  */
@@ -1707,6 +1822,7 @@ export async function checkProviderUsage(
   providerId: ProviderId,
   fetchImpl: FetchLike = fetch,
   getCredential: CredentialResolver = defaultCredentialResolver,
+  getCodexCliCredential: () => CodexCliCredential | null = resolveCodexCliCredential,
 ): Promise<ProviderUsageResult> {
   const spec = PROVIDERS.find(p => p.id === providerId)
   if (!spec) return { providerId, providerName: providerId, configured: false, ok: false, status: "Unknown provider" }
@@ -1775,6 +1891,17 @@ export async function checkProviderUsage(
   }
 
   const secret = spec.id === "command-code" ? resolveCommandCodeCredential(resolved) : resolved.value
+  if (!secret && spec.id === "codex") {
+    // No OpenCode credential: try the Codex CLI file directly before giving up.
+    const cli = getCodexCliCredential()
+    if (!cli?.token) return finishError(false, "not configured")
+    try {
+      const windows = await fetchCodexUsage(cli.token, cli.accountId, fetchImpl)
+      return { providerId: spec.id, providerName: spec.name, configured: true, ok: true, status: summarize(spec.name, windows), windows }
+    } catch (err) {
+      return finishError(true, err instanceof Error ? err.message : "Request failed")
+    }
+  }
   if (!secret) {
     return finishError(false, "not configured")
   }
@@ -1789,9 +1916,36 @@ export async function checkProviderUsage(
       case "deepseek":
         windows = await fetchDeepSeekBalance(secret, fetchImpl)
         break
-      case "codex":
-        windows = await fetchCodexUsage(secret, resolved.accountId, fetchImpl)
+      case "codex": {
+        // The OpenCode credential may be a Sign-in-with-ChatGPT token-sharing
+        // token (aud api.openai.com, scope chatgpt.tokens.use.direct) which
+        // chats fine but the ChatGPT wham/usage backend rejects with 401
+        // no_matching_rule. Fall back to the Codex CLI's own OAuth credential
+        // (~/.codex/auth.json), which targets that backend directly.
+        const candidates: Array<{ token: string; accountId: string | null }> = [
+          { token: secret, accountId: resolved.accountId },
+        ]
+        const cli = getCodexCliCredential()
+        if (cli?.token && cli.token !== secret) {
+          candidates.push({ token: cli.token, accountId: cli.accountId ?? resolved.accountId })
+        }
+        let codexWindows: UsageWindow[] | null = null
+        let lastErr: unknown = null
+        for (const candidate of candidates) {
+          try {
+            codexWindows = await fetchCodexUsage(candidate.token, candidate.accountId, fetchImpl)
+            lastErr = null
+            break
+          } catch (err) {
+            lastErr = err
+            const isLast = candidate === candidates[candidates.length - 1]
+            if (isLast || !isCodexAuthError(err)) throw err
+          }
+        }
+        if (!codexWindows) throw lastErr
+        windows = codexWindows
         break
+      }
       case "claude":
         windows = await fetchClaudeUsage(secret, fetchImpl)
         break
@@ -1854,11 +2008,11 @@ function summarize(name: string, windows: UsageWindow[]): string {
   const first = windows[0]
   if (!first) return `${name} — no data`
   if (first.valueLabel) {
-    if (first.resetsAt) return `${name} — ${first.valueLabel} · resets ${formatResetDuration(first.resetsAt)}`
+    if (first.resetsAt) return `${name} — ${first.valueLabel} ↻ ${formatResetDuration(first.resetsAt, Date.now(), 2)}`
     return `${name} — ${first.valueLabel}`
   }
   if (first.percent != null) {
-    const suffix = first.resetsAt ? ` · resets ${formatResetDuration(first.resetsAt)}` : ""
+    const suffix = first.resetsAt ? ` ↻ ${formatResetDuration(first.resetsAt, Date.now(), 2)}` : ""
     return `${name} — ${first.percent.toFixed(0)}%${suffix}`
   }
   return name

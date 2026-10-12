@@ -10,6 +10,13 @@
  * independently every two minutes with a ~15s timeout.
  * Errors / unconfigured states never leak secrets.
  *
+ * Row geometry is fixed per provider, not fitted per row: every window label
+ * in a provider pads to one gutter so all bars start in the same column and
+ * share one width — the widest the budget allows, since cells are atomic and
+ * width is granularity. The reset countdown lives on its own dim second
+ * line, aligned under the bar start, so rows wrap at one designed break
+ * point instead of splitting bars mid-row at a different point each.
+ *
  * V2 API: Context from @opencode-ai/plugin/tui.
  */
 import { createSignal, createEffect, createMemo, onCleanup, For, Show } from "solid-js"
@@ -31,6 +38,9 @@ import {
   dollarPoolRemaining,
   shortDollars,
   toNumber,
+  paceMarkerIndex,
+  isOverPace,
+  windowPacePercent,
 } from "./provider-usage.js"
 import type { ProviderId, ProviderUsageResult, UsageDisplayMode } from "./provider-usage.js"
 import {
@@ -44,12 +54,66 @@ import type { DroidUsageQuery } from "./droid-usage.js"
 import { t } from "./i18n.js"
 import { formatResetDuration } from "./formatter.js"
 import { resolveThemeColors } from "./theme-map.js"
-import { getSettingsStore } from "./settings.js"
-import { truncateToWidth, visualWidth } from "./text-width.js"
-import { percentBar, providerHeaderFit, providerRowLayout, usageLevel } from "./tui-layout.js"
+import { getSettingsStore, DEFAULT_SETTINGS, optionsToSettings } from "./settings.js"
+import { truncateToWidth, visualWidth, padEndToWidth } from "./text-width.js"
+import { providerHeaderFit, usageLevel, solidBar, providerBarWidth, PROVIDER_SUFFIX_USED, PROVIDER_SUFFIX_REMAINING, PROVIDER_SUFFIX_PACE } from "./tui-layout.js"
 import type { UsageLevel } from "./tui-layout.js"
 
 const REFRESH_MS = 2 * 60 * 1000 // every 2 minutes
+// Update countdowns and pace markers locally; never poll provider APIs on ticks.
+const TICK_MS = 1000
+
+/** Bar glide duration on data refresh. */
+const TWEEN_MS = 260
+
+/**
+ * Per-provider smooth-percent store: rows read `get(label)` (falling back to
+ * the raw percent) and bars glide to refreshed values instead of jumping.
+ * One shared 60fps interval eases every pending entry (easeOutCubic) and stops
+ * itself once settled, so idle panels cost nothing.
+ */
+function createSmoothPercents(): {
+  get: (label: string) => number | undefined
+  set: (label: string, target: number) => void
+  stop: () => void
+} {
+  const [values, setValues] = createSignal<Record<string, number>>({})
+  const pending = new Map<string, { from: number; target: number; start: number }>()
+  let timer: ReturnType<typeof setInterval> | null = null
+  const tick = () => {
+    const now = Date.now()
+    const out: Record<string, number> = {}
+    let running = false
+    for (const [label, m] of pending) {
+      const t = Math.min(1, (now - m.start) / TWEEN_MS)
+      const eased = 1 - Math.pow(1 - t, 3) // easeOutCubic
+      out[label] = t >= 1 ? m.target : m.from + (m.target - m.from) * eased
+      if (t < 1) running = true
+    }
+    setValues(out)
+    if (!running && timer) {
+      clearInterval(timer)
+      timer = null
+    }
+  }
+  return {
+    get: label => values()[label],
+    set: (label, target) => {
+      const prev = pending.get(label)
+      const from = prev ? values()[label] ?? target : target
+      pending.set(label, { from, target, start: Date.now() })
+      if (!timer) timer = setInterval(tick, 16)
+      tick()
+    },
+    stop: () => {
+      pending.clear()
+      if (timer) {
+        clearInterval(timer)
+        timer = null
+      }
+    },
+  }
+}
 
 const PROVIDER_NAMES: Record<string, string> = Object.fromEntries(
   PROVIDERS.map(p => [p.id, p.name]),
@@ -126,14 +190,32 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
   }
   const [localCollapse, setLocalCollapse] = createSignal<Record<string, boolean>>({})
 
-  // ── Shared settings store: used vs remaining display mode ──
-  let settingsStore: { readonly providerUsageDisplay?: UsageDisplayMode } | null = null
+  // ── Shared settings store: display mode + pace readout toggle ──
+  let settingsStore: { readonly providerUsageDisplay?: UsageDisplayMode; readonly showPace?: boolean } | null = null
   try {
     const [store] = getSettingsStore(context)
     settingsStore = store
   } catch { /* fall back to defaults */ }
-  const displayMode = (): UsageDisplayMode =>
-    settingsStore?.providerUsageDisplay === "remaining" ? "remaining" : "used"
+  const displayMode = (): UsageDisplayMode => {
+    const stored = settingsStore?.providerUsageDisplay
+    if (stored === "remaining" || stored === "used") return stored
+    try {
+      const fromOptions = optionsToSettings(context.options).providerUsageDisplay
+      if (fromOptions === "remaining" || fromOptions === "used") return fromOptions
+    } catch { /* defaults */ }
+    return DEFAULT_SETTINGS.providerUsageDisplay
+  }
+  // Pace readout toggle (see DEFAULT_SETTINGS). The readout sits on the bar
+  // line when enabled; the reset already has its own second line, so pace
+  // costs no wrap. It still defaults off — hover carries the same number.
+  const showPace = (): boolean => {
+    if (settingsStore?.showPace !== undefined) return settingsStore.showPace === true
+    try {
+      const fromOptions = optionsToSettings(context.options).showPace
+      if (typeof fromOptions === "boolean") return fromOptions
+    } catch { /* defaults */ }
+    return DEFAULT_SETTINGS.showPace
+  }
 
   const isCollapsed = (id: ProviderId): boolean => {
     const override = localCollapse()[id]
@@ -211,6 +293,8 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
   const [states, setStates] = createSignal<ProviderState[]>(
     enabledIds.map(id => ({ id, loading: false, result: null })),
   )
+
+  const [nowMs, setNowMs] = createSignal(Date.now())
 
   // ── Droid: session-family tracked FSC via the opencode-droid-v2 RPC ──
 
@@ -322,6 +406,7 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
     for (const id of enabledIds) {
       timers.push(setInterval(() => { void refreshOne(id) }, REFRESH_MS))
     }
+    timers.push(setInterval(() => { setNowMs(Date.now()) }, TICK_MS))
     if (gateEnabled) {
       timers.push(setInterval(() => { void refreshPluginGate() }, REFRESH_MS))
     }
@@ -401,6 +486,41 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
             return status.startsWith(prefix) ? status.slice(prefix.length) : status
           }
           const header = () => providerHeaderFit(panelWidth() - HEADER_INSET, PROVIDER_NAMES[state.id] ?? state.id, headerText())
+          // Fixed-geometry gutter: every window label in this provider pads
+          // to the widest one, so all bars start in the same column.
+          const displayLabel = (raw: string): string => {
+            if (state.id === "droid") {
+              const g = /^(Standard|Core) · (5h|weekly|monthly)$/.exec(raw)
+              if (g) return g[2].charAt(0).toUpperCase() + g[2].slice(1)
+            }
+            return raw
+          }
+          const labelWidth = (): number => {
+            let m = 0
+            for (const w of state.result?.windows ?? []) m = Math.max(m, visualWidth(`${displayLabel(w.label)}: `))
+            return m
+          }
+          // Per-provider bar width: the widest bar that fits this provider's
+          // gutter + worst-case suffix at the narrowest row indent, shared by
+          // every row so bars compare directly, and as wide as the budget
+          // allows (cells are atomic, so width IS granularity). Droid group
+          // sub-rows indent one extra cell, hence the -1 when gated in.
+          const suffixBudget = (): number =>
+            (displayMode() === "remaining" ? PROVIDER_SUFFIX_REMAINING : PROVIDER_SUFFIX_USED) +
+            (showPace() ? PROVIDER_SUFFIX_PACE : 0)
+          const minContentWidth = (): number =>
+            panelWidth() - BODY_INSET - (state.id === "droid" ? 1 : 0)
+          const barWidth = (): number =>
+            providerBarWidth(minContentWidth(), labelWidth(), suffixBudget())
+          // Smooth bar transitions: glide displayed percents toward refreshed
+          // values (one shared interval, self-stopping when settled).
+          const smooth = createSmoothPercents()
+          createEffect(() => {
+            for (const w of state.result?.windows ?? []) {
+              if (w.percent != null) smooth.set(w.label, w.percent)
+            }
+          })
+          onCleanup(() => smooth.stop())
           return (
             <box flexDirection="column">
               <box flexDirection="row" justifyContent="space-between" gap={1} onMouseDown={() => toggle(state.id)} paddingX={0}>
@@ -440,31 +560,86 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
                           : win.label
                         const isDollarPool = DOLLAR_POOL_LABEL.test(win.valueLabel ?? "")
                         const label = windowLabel ? windowLabel + ": " : ""
+                        const paddedLabel = () => padEndToWidth(label, labelWidth())
                         // Droid group rows sit one extra cell to the right.
                         const contentWidth = () => panelWidth() - BODY_INSET - (droidGroup ? 1 : 0)
                         // Each bar is colored by its own used percent; the
                         // header dot keeps the worst window.
                         const winColor = () => levelColor(usageLevel(win.percent))
+                        // On-pace budget marker at the elapsed fraction of
+                        // the window: red past the budget, green within it.
+                        const paceColor = () => (isOverPace(win, nowMs()) ? redColor() : greenColor())
+                        // Pace share as displayed: elapsed % in used mode, the
+                        // time-left-at-pace in remaining mode. Null without bounds.
+                        const paceShown = () => {
+                          const pace = windowPacePercent(win, nowMs())
+                          return pace == null ? null : (displayMode() === "remaining" ? 100 - pace : pace)
+                        }
+                        // Hover swaps the reset suffix for elapsed/total detail.
+                        const [hover, setHover] = createSignal(false)
+                        const rowMouse = {
+                          onMouseOver: () => setHover(true),
+                          onMouseOut: () => setHover(false),
+                        }
 
                         function renderWindow(): JSX.Element {
                           if (win.percent != null) {
-                            const shownPercent = () =>
-                              displayMode() === "remaining" ? 100 - win.percent! : win.percent!
-                            const percentSuffix = () =>
-                              ` ${Math.round(shownPercent())}%${displayMode() === "remaining" ? ` ${t("left")}` : ""}`
-                            const layout = () => {
-                              const reset = !isDollarPool && win.resetsAt ? formatResetDuration(win.resetsAt) : ""
-                              return providerRowLayout(
-                                contentWidth(),
-                                label,
-                                percentSuffix(),
-                                reset ? ` · ${t("providerResets")} ${reset}` : "",
-                                reset ? ` · ${reset}` : "",
-                              )
+                            const shownPercent = () => {
+                              const smoothed = smooth.get(win.label)
+                              const pct = smoothed != null ? smoothed : win.percent!
+                              return displayMode() === "remaining" ? 100 - pct : pct
                             }
-                            // Dollar pools render "Monthly: [bar] N% left" plus a
-                            // second line "[credits]$/[allowance]$"; other windows
-                            // keep " · resets <duration>".
+                            const percentSuffix = () =>
+                              ` ${shownPercent().toFixed(1)}%${displayMode() === "remaining" ? ` ${t("left")}` : ""}`
+                            const paceSuffix = () =>
+                              showPace() && paceShown() != null ? ` │${Math.round(paceShown()!)}%` : ""
+                            // Bar geometry comes from the provider scope: one shared
+                            // width per provider (comparison) at the max the
+                            // budget allows (width is granularity). The pace
+                            // readout is budgeted in, so it always fits when
+                            // enabled; the reset already has its own line.
+                            const line1Pace = () => paceSuffix()
+                            // Live countdown on the 1s clock tick. "↻" replaces
+                            // the translated word (saves ~8 cells;
+                            // locale-neutral; 2-unit duration).
+                            const resetText = () => win.resetsAt ? formatResetDuration(win.resetsAt, nowMs(), 2) : ""
+                            // Hover carries the pace number only: a quick checkable
+                            // readout that fits on any panel instead of a
+                            // verbose line that wraps mid-phrase.
+                            const hoverText = () => {
+                              const pace = paceShown()
+                              return pace != null ? `│${Math.round(pace)}%` : ""
+                            }
+                            const markerIdx = () => paceMarkerIndex(win, displayMode(), barWidth(), nowMs())
+                            const parts = () => solidBar(shownPercent(), barWidth(), markerIdx())
+                            // Second line, aligned under the bar start: reset
+                            // countdown, or the pace number while hovered.
+                            // One designed break point — never ragged.
+                            const resetLine = () => {
+                              if (hover()) return hoverText() || (win.resetsAt ? `↻ ${resetText()}` : "")
+                              if (!win.resetsAt) return ""
+                              return truncateToWidth(`↻ ${resetText()}`, Math.max(0, contentWidth() - labelWidth()))
+                            }
+                            // Solid two-tone bar, Dist-style: used cells in the
+                            // window color, remaining cells dim — no dotted
+                            // track, no backgrounds. The thin │ tick reads as
+                            // a notch via its cell padding in every state.
+                            const renderBar = () => (
+                              <For each={parts()}>
+                                {part => (
+                                  <span
+                                    style={{
+                                      fg: part.kind === "filled" ? winColor() : part.kind === "marker" ? paceColor() : dimColor(),
+                                    } as any}
+                                  >
+                                    {part.text}
+                                  </span>
+                                )}
+                              </For>
+                            )
+                            // Dollar pools render "Monthly: [bar] N% left" plus
+                            // a second line "[credits]$/[allowance]$"; other
+                            // windows keep " · resets <duration>".
                             const poolCredits = isDollarPool
                               ? (displayMode() === "remaining"
                                 ? dollarPoolRemaining(win.valueLabel)
@@ -474,42 +649,48 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
                             return (
                               <Show when={!isDollarPool} fallback={
                                 <box flexDirection="column">
-                                  <text fg={mutedColor()}>
-                                    {label}
-                                    <span style={{ fg: winColor() } as any}>
-                                      {percentBar(shownPercent(), layout().barWidth)}{percentSuffix()}
-                                    </span>
+                                  <text fg={mutedColor()} wrapMode="none" {...rowMouse}>
+                                    {paddedLabel()}
+                                    {renderBar()}
+                                    <span style={{ fg: winColor() } as any}>{percentSuffix()}</span>
                                   </text>
-                                  <text>
+                                  <text fg={dimColor()} wrapMode="none">
+                                    {" ".repeat(labelWidth())}
                                     <span style={{ fg: winColor() } as any}>
-                                      {`${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`}
+                                      {truncateToWidth(`${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`, Math.max(1, contentWidth() - labelWidth()))}
                                     </span>
                                   </text>
                                 </box>
                               }>
-                                <text fg={mutedColor()}>
-                                  {label}
-                                  <span style={{ fg: winColor() } as any}>
-                                    {percentBar(shownPercent(), layout().barWidth)}{percentSuffix()}
-                                  </span>
-                                  {layout().reset ? (
-                                    <span style={{ fg: dimColor() } as any}>{layout().reset}</span>
-                                  ) : null}
-                                </text>
+                                <box flexDirection="column">
+                                  <text fg={mutedColor()} wrapMode="none" {...rowMouse}>
+                                    {paddedLabel()}
+                                    {renderBar()}
+                                    <span style={{ fg: winColor() } as any}>{percentSuffix()}</span>
+                                    {line1Pace() ? (
+                                      <span style={{ fg: dimColor() } as any}>{line1Pace()}</span>
+                                    ) : null}
+                                  </text>
+                                  <Show when={resetLine()}>
+                                    <text fg={dimColor()} wrapMode="none" {...rowMouse}>
+                                      {" ".repeat(labelWidth())}{resetLine()}
+                                    </text>
+                                  </Show>
+                                </box>
                               </Show>
                             )
                           }
                           if (win.valueLabel) {
                             return (
                               <text fg={mutedColor()}>
-                                {label}
+                                {padEndToWidth(label, labelWidth())}
                                 <span style={{ fg: greenColor() } as any}>
-                                  {truncateToWidth(win.valueLabel, Math.max(1, contentWidth() - visualWidth(label)))}
+                                  {truncateToWidth(win.valueLabel, Math.max(1, contentWidth() - labelWidth()))}
                                 </span>
                               </text>
                             )
                           }
-                          return <text fg={mutedColor()}>{label}—</text>
+                          return <text fg={mutedColor()}>{padEndToWidth(label, labelWidth())}—</text>
                         }
 
                         if (droidGroup) {
