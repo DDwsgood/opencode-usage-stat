@@ -1,5 +1,14 @@
 import type { ProviderUsageResult, UsageWindow } from "./provider-usage.js";
+/**
+ * droid provider plugin ids. The block is eligible when either is installed at
+ * the current location: `opencode-droid-v2` (local bridge, also registers the
+ * usage RPC below) or `opencode-droid-direct` (direct HTTP, no usage RPC).
+ */
+export declare const DROID_PLUGIN_IDS: readonly ["opencode-droid-v2", "opencode-droid-direct"];
+/** Plugin id that registers the portable `usage` RPC (bridge build only). */
 export declare const DROID_PLUGIN_ID = "opencode-droid-v2";
+/** Direct-HTTP droid plugin: provides the provider but no usage RPC. */
+export declare const DROID_DIRECT_PLUGIN_ID = "opencode-droid-direct";
 export declare const DROID_PROVIDER_NAME = "Droid (Factory)";
 export declare const DROID_ALIASES: string[];
 export declare const DROID_ENV_KEYS: string[];
@@ -7,7 +16,9 @@ export declare const DROID_ENV_KEYS: string[];
  * Portable RPC descriptor, structurally identical to `DroidUsageRpc` exported
  * by opencode-droid-v2/rpc.ts. Kept as a local literal so this plugin takes no
  * dependency on the droid plugin's internals or on @factory packages; the
- * host resolves the registered handler by `id`.
+ * host resolves the registered handler by `id`. Only opencode-droid-v2
+ * registers this RPC, so with only opencode-droid-direct installed the lookup
+ * fails and the FSC half degrades to the account-quota source.
  */
 export declare const DROID_USAGE_RPC: {
     readonly id: "opencode-droid-v2";
@@ -131,7 +142,7 @@ export declare function hasEnabledDroidModel(models: ReadonlyArray<{
     providerID?: string;
     enabled?: boolean;
 }> | undefined | null): boolean;
-/** Visible only when ALL three hold: config opt-in, plugin installed, enabled droid model. */
+/** Visible only when ALL three hold: config opt-in, a droid plugin installed, enabled droid model. */
 export declare function isDroidUsageVisible(opts: {
     configEnabled: boolean;
     pluginIds: readonly string[];

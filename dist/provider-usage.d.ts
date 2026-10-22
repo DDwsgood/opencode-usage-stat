@@ -121,16 +121,36 @@ export declare function parseOpenRouterCredits(payload: unknown): UsageWindow[];
 export declare function fetchOpenRouterCredits(apiKey: string, fetchImpl?: FetchLike): Promise<UsageWindow[]>;
 export declare const OLLAMA_CLOUD_ALIASES: string[];
 export declare const OLLAMA_CLOUD_ENV_KEYS: string[];
+export declare const OLLAMA_CLOUD_BALANCE_URL = "https://ollama.com/api/balance";
 export interface OllamaCloudCredential {
+    apiKey: string | null;
     cookie: string | null;
 }
+/**
+ * API key first (OpenCode credential store → auth.json → env → .env, then the
+ * plugin's own secure JSON), session cookie second. The cookie only feeds the
+ * HTML fallback when no API key is configured or the key is rejected.
+ */
+export declare function resolveOllamaCloudCredential(resolve?: CredentialResolver): OllamaCloudCredential;
 /** Cookie from the plugin's own secure file or OpenChamber's shared one. */
 export declare function resolveOllamaCloudCookie(): string | null;
 /**
- * Parse https://ollama.com/settings HTML into usage windows. Fragile by design.
- * New billing (Sept 2026): "Monthly usage" meter, "$X of $Y used", reset via
- * data-time, plan badge after "Included usage", plus "Balance remaining".
- * Legacy billing: Session/Weekly percentages and "Premium requests N / M".
+ * Parse https://ollama.com/api/balance. Two billing shapes:
+ *   - flat monthly allowance (new billing): included.balance_usd +
+ *     allowance_usd + period.until, e.g. $60/month
+ *   - legacy plans: included.session / included.weekly with remaining_percent
+ *     (0-100 remaining) and resets_at
+ * purchased.balance_usd is extra credit in both shapes. `percent` in the
+ * result is always "used", matching every other provider.
+ */
+export declare function parseOllamaBalance(payload: unknown): UsageWindow[];
+export declare function fetchOllamaCloudBalance(apiKey: string, fetchImpl?: FetchLike): Promise<UsageWindow[]>;
+/**
+ * Parse https://ollama.com/settings HTML into usage windows. Fragile by design;
+ * only used when no API key is available. New billing (Sept 2026): "Monthly
+ * usage" meter, "$X of $Y used", reset via data-time, plan badge after
+ * "Included usage", plus "Balance remaining". Legacy billing: Session/Weekly
+ * percentages and "Premium requests N / M".
  */
 export declare function parseOllamaSettingsHtml(html: string): UsageWindow[];
 export declare function fetchOllamaCloudUsage(cookie: string, fetchImpl?: FetchLike): Promise<UsageWindow[]>;

@@ -1728,11 +1728,58 @@ async function fetchOpenRouterCredits(apiKey, fetchImpl = fetch) {
   return windows;
 }
 var OLLAMA_CLOUD_ALIASES = ["ollama-cloud", "ollama"];
-var OLLAMA_CLOUD_ENV_KEYS = [];
-function resolveOllamaCloudCookie() {
+var OLLAMA_CLOUD_ENV_KEYS = ["OLLAMA_CLOUD_API_KEY", "OLLAMA_API_KEY"];
+var OLLAMA_CLOUD_BALANCE_URL = "https://ollama.com/api/balance";
+function resolveOllamaCloudCredential(resolve = resolveCredential) {
+  const resolved = resolve({ aliases: OLLAMA_CLOUD_ALIASES, envKeys: OLLAMA_CLOUD_ENV_KEYS }).value;
   const data = readSecureProviderJson("ollama-cloud");
+  const apiKey = nonEmptyString(resolved) ?? nonEmptyString(data?.apiKey ?? data?.api_key);
   const cookie = nonEmptyString(data?.cookie ?? data?.session);
-  return cookie ?? null;
+  return { apiKey, cookie };
+}
+function parseOllamaBalance(payload) {
+  const root = asObject(payload);
+  const included = asObject(root?.included);
+  if (!root || !included) return [];
+  const out = [];
+  const balance = toNumber(included.balance_usd);
+  const allowance = toNumber(included.allowance_usd);
+  if (balance != null && allowance != null && allowance > 0) {
+    const period = asObject(included.period);
+    out.push(percentWindow(
+      "Monthly",
+      clampPct((allowance - balance) / allowance * 100),
+      period?.until,
+      `$${fmtMoney(balance)} / $${fmtMoney(allowance)} left`
+    ));
+  }
+  const legacy = [["session", "Session"], ["weekly", "Weekly"]];
+  for (const [key, label] of legacy) {
+    const limit = asObject(included[key]);
+    const remaining = toNumber(limit?.remaining_percent);
+    if (remaining == null) continue;
+    out.push(percentWindow(label, clampPct(100 - clampPct(remaining)), limit?.resets_at));
+  }
+  const credit = toNumber(asObject(root.purchased)?.balance_usd);
+  if (credit != null && credit > 0) {
+    out.push({ label: "Extra", percent: null, resetsAt: null, valueLabel: `$${fmtMoney(credit)} left` });
+  }
+  return out;
+}
+var OLLAMA_API_KEY_REJECTED = "Ollama Cloud API key rejected \u2014 update OLLAMA_CLOUD_API_KEY";
+var OLLAMA_RATE_LIMITED = "Ollama Cloud rate limit reached \u2014 try again shortly";
+async function fetchOllamaCloudBalance(apiKey, fetchImpl = fetch) {
+  const response = await fetchWithTimeout(OLLAMA_CLOUD_BALANCE_URL, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" }
+  }, fetchImpl);
+  if (response.status === 429) throw new Error(OLLAMA_RATE_LIMITED);
+  if (!response.ok) {
+    throw await errorFrom(response, "Ollama Cloud", response.status === 403 || response.status === 401 ? OLLAMA_API_KEY_REJECTED : void 0);
+  }
+  const windows = parseOllamaBalance(await response.json().catch(() => null));
+  if (windows.length === 0) throw new Error("Ollama Cloud balance data could not be parsed");
+  return windows;
 }
 function parseOllamaSettingsHtml(html) {
   const out = [];
@@ -1774,6 +1821,12 @@ function parseOllamaSettingsHtml(html) {
   }
   return out;
 }
+var OLLAMA_COOKIE_EXPIRED = "Ollama Cloud cookie expired \u2014 update the saved session cookie or use an API key";
+function isOllamaSignIn(response, html) {
+  const finalUrl = typeof response.url === "string" ? response.url : "";
+  if (/\/signin(?:[/?#]|$)/i.test(finalUrl)) return true;
+  return /<title>\s*sign\s*in\s*<\/title>/i.test(html);
+}
 async function fetchOllamaCloudUsage(cookie, fetchImpl = fetch) {
   const response = await fetchWithTimeout("https://ollama.com/settings", {
     method: "GET",
@@ -1783,11 +1836,14 @@ async function fetchOllamaCloudUsage(cookie, fetchImpl = fetch) {
       "Accept-Encoding": "identity"
     }
   }, fetchImpl);
+  if (response.status >= 300 && response.status < 400) throw new Error(OLLAMA_COOKIE_EXPIRED);
   if (!response.ok) {
-    throw await errorFrom(response, "Ollama Cloud", response.status === 403 || response.status === 401 ? "Ollama Cloud cookie expired \u2014 update the saved session cookie" : void 0);
+    throw await errorFrom(response, "Ollama Cloud", response.status === 403 || response.status === 401 ? OLLAMA_COOKIE_EXPIRED : void 0);
   }
-  const windows = parseOllamaSettingsHtml(await response.text());
-  if (windows.length === 0) throw new Error("Ollama Cloud usage data could not be parsed");
+  const html = await response.text();
+  if (isOllamaSignIn(response, html)) throw new Error(OLLAMA_COOKIE_EXPIRED);
+  const windows = parseOllamaSettingsHtml(html);
+  if (windows.length === 0) throw new Error("Ollama Cloud usage data could not be parsed \u2014 the saved cookie may be stale or the settings page layout changed");
   return windows;
 }
 var COPILOT_ALIASES = ["github-copilot", "copilot", "github"];
@@ -2460,7 +2516,8 @@ var PROVIDERS = [
   { id: "cursor", name: "Cursor", aliases: CURSOR_ALIASES, envKeys: CURSOR_ENV_KEYS },
   { id: "command-code", name: "Command Code", aliases: COMMAND_CODE_ALIASES, envKeys: COMMAND_CODE_ENV_KEYS },
   { id: "devin", name: "Devin", aliases: DEVIN_ALIASES, envKeys: DEVIN_ENV_KEYS },
-  // No credential/env: data comes from the opencode-droid-v2 plugin RPC.
+  // No credential/env: data comes from a droid plugin — FSC via the
+  // opencode-droid-v2 usage RPC, account quota via the Factory billing endpoint.
   { id: "droid", name: "Droid (Factory)", aliases: ["droid", "factory"], envKeys: [] }
 ];
 var USAGE_STAT_PROVIDER_IDS = PROVIDERS.map((p) => p.id);
@@ -2524,11 +2581,26 @@ async function checkProviderUsage(providerId, fetchImpl = fetch, getCredential =
     error: message
   });
   if (spec.id === "ollama-cloud") {
-    const cookie = resolveOllamaCloudCookie();
-    if (!cookie) return finishError(false, `${spec.name} \u2014 not configured (no saved cookie)`);
+    const { apiKey, cookie } = resolveOllamaCloudCredential(getCredential);
+    if (!apiKey && !cookie) return finishError(false, `${spec.name} \u2014 not configured (no API key or saved cookie)`);
+    const ok = (windows) => ({
+      providerId: spec.id,
+      providerName: spec.name,
+      configured: true,
+      ok: true,
+      status: summarize(spec.name, windows),
+      windows
+    });
     try {
-      const windows = await fetchOllamaCloudUsage(cookie, fetchImpl);
-      return { providerId: spec.id, providerName: spec.name, configured: true, ok: true, status: summarize(spec.name, windows), windows };
+      if (apiKey) {
+        try {
+          return ok(await fetchOllamaCloudBalance(apiKey, fetchImpl));
+        } catch (err) {
+          const rejected = err instanceof Error && err.message === OLLAMA_API_KEY_REJECTED;
+          if (!cookie || !rejected) throw err;
+        }
+      }
+      return ok(await fetchOllamaCloudUsage(cookie, fetchImpl));
     } catch (err) {
       return finishError(true, err instanceof Error ? err.message : "Request failed");
     }
@@ -2929,6 +3001,7 @@ function saveKeyring(storage, loaded, data) {
 }
 
 // src/droid-usage.ts
+var DROID_PLUGIN_IDS = ["opencode-droid-v2", "opencode-droid-direct"];
 var DROID_PLUGIN_ID = "opencode-droid-v2";
 var DROID_PROVIDER_NAME = "Droid (Factory)";
 var DROID_USAGE_RPC = {
@@ -3062,7 +3135,7 @@ function hasEnabledDroidModel(models) {
   return Array.isArray(models) && models.some((m) => m?.providerID === "droid" && m?.enabled === true);
 }
 function isDroidUsageVisible(opts) {
-  return opts.configEnabled === true && opts.pluginIds.includes(DROID_PLUGIN_ID) && opts.hasDroidModel === true;
+  return opts.configEnabled === true && opts.pluginIds.some((id) => DROID_PLUGIN_IDS.includes(id)) && opts.hasDroidModel === true;
 }
 function asObject2(value) {
   return value && typeof value === "object" ? value : null;
@@ -3178,7 +3251,7 @@ function droidRpcErrorMessage(error) {
   const type = typeof error?.type === "string" ? error.type : null;
   switch (type) {
     case "rpc.unavailable":
-      return "usage RPC unavailable \u2014 is opencode-droid-v2 enabled at this location?";
+      return "session FSC unavailable \u2014 only opencode-droid-v2 exposes the usage RPC";
     case "rpc.method_not_found":
       return "opencode-droid-v2 does not expose the usage RPC \u2014 update the plugin";
     case "rpc.invalid_input":
@@ -3238,10 +3311,10 @@ async function checkDroidUsage(query, family, options = {}) {
     }
   }
   if (!summary && !quota) {
-    if (!query && quotaState === "none") return fail(false, "usage RPC unavailable on this OpenCode host");
+    if (!query && quotaState === "none") return fail(false, "session FSC needs opencode-droid-v2; opencode-droid-direct reports no usage");
     const reasons = [];
     if (trackedError) reasons.push(trackedError);
-    else if (!query) reasons.push("usage RPC unavailable on this host");
+    else if (!query) reasons.push("session FSC unavailable (only opencode-droid-v2 exposes the usage RPC)");
     if (quotaState === "failed") reasons.push("account usage request failed");
     else if (quotaState === "missing") reasons.push("no Factory credential (no CLI keyring, no saved web credential)");
     return fail(query != null || quotaState !== "none", reasons.join(" \xB7 ") || "no usage data available");
@@ -3250,7 +3323,14 @@ async function checkDroidUsage(query, family, options = {}) {
   if (summary) {
     windows.push(...droidUsageWindows(summary, scopedCount > 0));
   } else {
-    windows.push({ label: "Session FSC", percent: null, resetsAt: null, valueLabel: "unknown" });
+    windows.push({
+      label: "Session FSC",
+      percent: null,
+      resetsAt: null,
+      // No query at all means the installed plugin has no usage RPC
+      // (opencode-droid-direct); a query that errored leaves the value unknown.
+      valueLabel: trackedError ? "unknown" : "unavailable"
+    });
   }
   if (quota) {
     windows.push(...quota.windows);
@@ -3961,12 +4041,21 @@ function ProviderUsageBlocks(props) {
                           if (win.percent != null) {
                             const shownPercent = () => displayMode() === "remaining" ? 100 - win.percent : win.percent;
                             const percentSuffix = () => ` ${Math.round(shownPercent())}%${displayMode() === "remaining" ? ` ${t("left")}` : ""}`;
+                            const resetText = () => win.resetsAt ? formatResetDuration(win.resetsAt) : "";
                             const layout = () => {
-                              const reset = !isDollarPool && win.resetsAt ? formatResetDuration(win.resetsAt) : "";
+                              const reset = resetText();
                               return providerRowLayout(contentWidth(), label, percentSuffix(), reset ? ` \xB7 ${t("providerResets")} ${reset}` : "", reset ? ` \xB7 ${reset}` : "");
                             };
                             const poolCredits = isDollarPool ? displayMode() === "remaining" ? dollarPoolRemaining(win.valueLabel) : Math.max(0, totalDollars(win.valueLabel) - (dollarPoolRemaining(win.valueLabel) ?? 0)) : null;
                             const poolAllowance = isDollarPool ? totalDollars(win.valueLabel) : null;
+                            const poolLine = () => `${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`;
+                            const poolReset = () => {
+                              const reset = resetText();
+                              if (!reset) return "";
+                              const text2 = ` \xB7 ${t("providerResets")} ${reset}`;
+                              const room = contentWidth() - visualWidth(poolLine());
+                              return visualWidth(text2) <= room ? text2 : "";
+                            };
                             return _$createComponent(Show, {
                               when: !isDollarPool,
                               get fallback() {
@@ -3980,7 +4069,18 @@ function ProviderUsageBlocks(props) {
                                   _$insert(_el$17, () => percentBar(shownPercent(), layout().barWidth), null);
                                   _$insert(_el$17, percentSuffix, null);
                                   _$insertNode(_el$18, _el$19);
-                                  _$insert(_el$19, () => `${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`);
+                                  _$insert(_el$19, poolLine);
+                                  _$insert(_el$18, (() => {
+                                    var _c$2 = _$memo(() => !!poolReset());
+                                    return () => _c$2() ? (() => {
+                                      var _el$20 = _$createElement("span");
+                                      _$insert(_el$20, poolReset);
+                                      _$effect((_$p) => _$setProp(_el$20, "style", {
+                                        fg: dimColor()
+                                      }, _$p));
+                                      return _el$20;
+                                    })() : null;
+                                  })(), null);
                                   _$effect((_p$) => {
                                     var _v$7 = mutedColor(), _v$8 = {
                                       fg: winColor()
@@ -4008,12 +4108,12 @@ function ProviderUsageBlocks(props) {
                                 _$insert(_el$13, (() => {
                                   var _c$ = _$memo(() => !!layout().reset);
                                   return () => _c$() ? (() => {
-                                    var _el$20 = _$createElement("span");
-                                    _$insert(_el$20, () => layout().reset);
-                                    _$effect((_$p) => _$setProp(_el$20, "style", {
+                                    var _el$21 = _$createElement("span");
+                                    _$insert(_el$21, () => layout().reset);
+                                    _$effect((_$p) => _$setProp(_el$21, "style", {
                                       fg: dimColor()
                                     }, _$p));
-                                    return _el$20;
+                                    return _el$21;
                                   })() : null;
                                 })(), null);
                                 _$effect((_p$) => {
@@ -4033,53 +4133,53 @@ function ProviderUsageBlocks(props) {
                           }
                           if (win.valueLabel) {
                             return (() => {
-                              var _el$21 = _$createElement("text"), _el$22 = _$createElement("span");
-                              _$insertNode(_el$21, _el$22);
-                              _$insert(_el$21, label, _el$22);
-                              _$insert(_el$22, () => truncateToWidth(win.valueLabel, Math.max(1, contentWidth() - visualWidth(label))));
+                              var _el$22 = _$createElement("text"), _el$23 = _$createElement("span");
+                              _$insertNode(_el$22, _el$23);
+                              _$insert(_el$22, label, _el$23);
+                              _$insert(_el$23, () => truncateToWidth(win.valueLabel, Math.max(1, contentWidth() - visualWidth(label))));
                               _$effect((_p$) => {
                                 var _v$0 = mutedColor(), _v$1 = {
                                   fg: greenColor()
                                 };
-                                _v$0 !== _p$.e && (_p$.e = _$setProp(_el$21, "fg", _v$0, _p$.e));
-                                _v$1 !== _p$.t && (_p$.t = _$setProp(_el$22, "style", _v$1, _p$.t));
+                                _v$0 !== _p$.e && (_p$.e = _$setProp(_el$22, "fg", _v$0, _p$.e));
+                                _v$1 !== _p$.t && (_p$.t = _$setProp(_el$23, "style", _v$1, _p$.t));
                                 return _p$;
                               }, {
                                 e: void 0,
                                 t: void 0
                               });
-                              return _el$21;
+                              return _el$22;
                             })();
                           }
                           return (() => {
-                            var _el$23 = _$createElement("text"), _el$24 = _$createTextNode(`\u2014`);
-                            _$insertNode(_el$23, _el$24);
-                            _$insert(_el$23, label, _el$24);
-                            _$effect((_$p) => _$setProp(_el$23, "fg", mutedColor(), _$p));
-                            return _el$23;
+                            var _el$24 = _$createElement("text"), _el$25 = _$createTextNode(`\u2014`);
+                            _$insertNode(_el$24, _el$25);
+                            _$insert(_el$24, label, _el$25);
+                            _$effect((_$p) => _$setProp(_el$24, "fg", mutedColor(), _$p));
+                            return _el$24;
                           })();
                         }
                         if (droidGroup) {
                           return (() => {
-                            var _el$25 = _$createElement("box"), _el$28 = _$createElement("box");
-                            _$insertNode(_el$25, _el$28);
-                            _$setProp(_el$25, "flexDirection", "column");
-                            _$insert(_el$25, _$createComponent(Show, {
+                            var _el$26 = _$createElement("box"), _el$29 = _$createElement("box");
+                            _$insertNode(_el$26, _el$29);
+                            _$setProp(_el$26, "flexDirection", "column");
+                            _$insert(_el$26, _$createComponent(Show, {
                               get when() {
                                 return !state.result?.windows?.[index() - 1]?.label.startsWith(`${droidGroup[1]} \xB7 `);
                               },
                               get children() {
-                                var _el$26 = _$createElement("text"), _el$27 = _$createTextNode(`:`);
-                                _$insertNode(_el$26, _el$27);
-                                _$insert(_el$26, () => droidGroup[1], _el$27);
-                                _$effect((_$p) => _$setProp(_el$26, "fg", mutedColor(), _$p));
-                                return _el$26;
+                                var _el$27 = _$createElement("text"), _el$28 = _$createTextNode(`:`);
+                                _$insertNode(_el$27, _el$28);
+                                _$insert(_el$27, () => droidGroup[1], _el$28);
+                                _$effect((_$p) => _$setProp(_el$27, "fg", mutedColor(), _$p));
+                                return _el$27;
                               }
-                            }), _el$28);
-                            _$setProp(_el$28, "flexDirection", "column");
-                            _$setProp(_el$28, "paddingLeft", 1);
-                            _$insert(_el$28, renderWindow);
-                            return _el$25;
+                            }), _el$29);
+                            _$setProp(_el$29, "flexDirection", "column");
+                            _$setProp(_el$29, "paddingLeft", 1);
+                            _$insert(_el$29, renderWindow);
+                            return _el$26;
                           })();
                         }
                         return renderWindow();

@@ -4,6 +4,9 @@
 //
 //   1. Session-tracked FSC — the public "usage" RPC that opencode-droid-v2
 //      registers on the OpenCode plugin host (see opencode-droid-v2/rpc.ts).
+//      Only the bridge build (opencode-droid-v2) exposes it; the direct-HTTP
+//      build (opencode-droid-direct) reports no per-session credits, so this
+//      half is simply absent when only that plugin is installed.
 //      The bridge process records one cumulative record per OpenCode session;
 //      `total.factoryCredits` is the Factory Standard Credits (FSC) observed
 //      in that session so far. FSC is a credit unit, not USD — rendered
@@ -23,7 +26,16 @@ import { formatTokens } from "./formatter.js"
 import { readSecureProviderJson } from "./credentials.js"
 import { getFactoryKeyringCredential, jwtExpiresAtMs } from "./factory-keyring.js"
 
+/**
+ * droid provider plugin ids. The block is eligible when either is installed at
+ * the current location: `opencode-droid-v2` (local bridge, also registers the
+ * usage RPC below) or `opencode-droid-direct` (direct HTTP, no usage RPC).
+ */
+export const DROID_PLUGIN_IDS = ["opencode-droid-v2", "opencode-droid-direct"] as const
+/** Plugin id that registers the portable `usage` RPC (bridge build only). */
 export const DROID_PLUGIN_ID = "opencode-droid-v2"
+/** Direct-HTTP droid plugin: provides the provider but no usage RPC. */
+export const DROID_DIRECT_PLUGIN_ID = "opencode-droid-direct"
 export const DROID_PROVIDER_NAME = "Droid (Factory)"
 export const DROID_ALIASES = ["droid", "factory"]
 export const DROID_ENV_KEYS: string[] = [] // session-tracked via plugin RPC; no credential exists here
@@ -32,7 +44,9 @@ export const DROID_ENV_KEYS: string[] = [] // session-tracked via plugin RPC; no
  * Portable RPC descriptor, structurally identical to `DroidUsageRpc` exported
  * by opencode-droid-v2/rpc.ts. Kept as a local literal so this plugin takes no
  * dependency on the droid plugin's internals or on @factory packages; the
- * host resolves the registered handler by `id`.
+ * host resolves the registered handler by `id`. Only opencode-droid-v2
+ * registers this RPC, so with only opencode-droid-direct installed the lookup
+ * fails and the FSC half degrades to the account-quota source.
  */
 export const DROID_USAGE_RPC = {
   id: DROID_PLUGIN_ID,
@@ -291,9 +305,11 @@ export function hasEnabledDroidModel(models: ReadonlyArray<{ providerID?: string
   return Array.isArray(models) && models.some(m => m?.providerID === "droid" && m?.enabled === true)
 }
 
-/** Visible only when ALL three hold: config opt-in, plugin installed, enabled droid model. */
+/** Visible only when ALL three hold: config opt-in, a droid plugin installed, enabled droid model. */
 export function isDroidUsageVisible(opts: { configEnabled: boolean; pluginIds: readonly string[]; hasDroidModel: boolean }): boolean {
-  return opts.configEnabled === true && opts.pluginIds.includes(DROID_PLUGIN_ID) && opts.hasDroidModel === true
+  return opts.configEnabled === true
+    && opts.pluginIds.some(id => (DROID_PLUGIN_IDS as readonly string[]).includes(id))
+    && opts.hasDroidModel === true
 }
 
 // ── Payload parsing (pure; tolerate partial/malformed records) ──
@@ -460,7 +476,7 @@ export function droidRpcErrorMessage(error: unknown): string {
     ? (error as { type: string }).type
     : null
   switch (type) {
-    case "rpc.unavailable": return "usage RPC unavailable — is opencode-droid-v2 enabled at this location?"
+    case "rpc.unavailable": return "session FSC unavailable — only opencode-droid-v2 exposes the usage RPC"
     case "rpc.method_not_found": return "opencode-droid-v2 does not expose the usage RPC — update the plugin"
     case "rpc.invalid_input": return "usage RPC rejected the request"
     case "rpc.invalid_output": return "usage RPC returned an unexpected payload"
@@ -552,10 +568,10 @@ export async function checkDroidUsage(
   }
 
   if (!summary && !quota) {
-    if (!query && quotaState === "none") return fail(false, "usage RPC unavailable on this OpenCode host")
+    if (!query && quotaState === "none") return fail(false, "session FSC needs opencode-droid-v2; opencode-droid-direct reports no usage")
     const reasons: string[] = []
     if (trackedError) reasons.push(trackedError)
-    else if (!query) reasons.push("usage RPC unavailable on this host")
+    else if (!query) reasons.push("session FSC unavailable (only opencode-droid-v2 exposes the usage RPC)")
     if (quotaState === "failed") reasons.push("account usage request failed")
     else if (quotaState === "missing") reasons.push("no Factory credential (no CLI keyring, no saved web credential)")
     return fail(query != null || quotaState !== "none", reasons.join(" · ") || "no usage data available")
@@ -565,7 +581,14 @@ export async function checkDroidUsage(
   if (summary) {
     windows.push(...droidUsageWindows(summary, scopedCount > 0))
   } else {
-    windows.push({ label: "Session FSC", percent: null, resetsAt: null, valueLabel: "unknown" })
+    windows.push({
+      label: "Session FSC",
+      percent: null,
+      resetsAt: null,
+      // No query at all means the installed plugin has no usage RPC
+      // (opencode-droid-direct); a query that errored leaves the value unknown.
+      valueLabel: trackedError ? "unknown" : "unavailable",
+    })
   }
   if (quota) {
     windows.push(...quota.windows)

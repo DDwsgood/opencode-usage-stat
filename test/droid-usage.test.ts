@@ -1,7 +1,9 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
+  DROID_DIRECT_PLUGIN_ID,
   DROID_PLUGIN_ID,
+  DROID_PLUGIN_IDS,
   DROID_PROVIDER_NAME,
   DROID_USAGE_RPC,
   FACTORY_USAGE_URL,
@@ -70,6 +72,17 @@ test("isDroidUsageVisible requires all three conditions", () => {
   assert.equal(isDroidUsageVisible({ ...all, hasDroidModel: false }), false)
   // Installed plugin + model without opt-in is not enough.
   assert.equal(isDroidUsageVisible({ configEnabled: false, pluginIds: [DROID_PLUGIN_ID], hasDroidModel: true }), false)
+})
+
+test("isDroidUsageVisible accepts the direct-HTTP droid plugin", () => {
+  const base = { configEnabled: true, hasDroidModel: true }
+  assert.deepEqual([...DROID_PLUGIN_IDS], ["opencode-droid-v2", DROID_DIRECT_PLUGIN_ID])
+  assert.equal(DROID_DIRECT_PLUGIN_ID, "opencode-droid-direct")
+  assert.equal(isDroidUsageVisible({ ...base, pluginIds: [DROID_DIRECT_PLUGIN_ID] }), true)
+  assert.equal(isDroidUsageVisible({ ...base, pluginIds: ["opencode-droid-v2", DROID_DIRECT_PLUGIN_ID] }), true)
+  // Still requires the model + opt-in.
+  assert.equal(isDroidUsageVisible({ ...base, hasDroidModel: false, pluginIds: [DROID_DIRECT_PLUGIN_ID] }), false)
+  assert.equal(isDroidUsageVisible({ ...base, configEnabled: false, pluginIds: [DROID_DIRECT_PLUGIN_ID] }), false)
 })
 
 test("hasEnabledDroidModel only counts enabled droid-provider models", () => {
@@ -239,7 +252,8 @@ test("checkDroidUsage without an RPC-capable client reports unavailable", async 
   const result = await checkDroidUsage(null, ["ses_1"])
   assert.equal(result.ok, false)
   assert.equal(result.configured, false)
-  assert.match(result.status, /usage RPC unavailable/)
+  assert.match(result.status, /opencode-droid-v2/)
+  assert.match(result.status, /opencode-droid-direct/)
 })
 
 test("checkDroidUsage reports waiting when no records exist for the family", async () => {
@@ -318,8 +332,28 @@ test("checkDroidUsage shows account quota even when the usage RPC is unavailable
   })
   assert.equal(result.ok, true)
   assert.equal(result.windows?.[0]?.label, "Session FSC")
-  assert.equal(result.windows?.[0]?.valueLabel, "unknown")
+  assert.equal(result.windows?.[0]?.valueLabel, "unavailable")
   assert.equal(result.windows?.find(w => w.label === "Standard · 5h")?.percent, 20)
+  assert.match(result.status, /session tracking unavailable/)
+})
+
+test("checkDroidUsage keeps account quota when the RPC plugin is absent (opencode-droid-direct)", async () => {
+  // opencode-droid-direct provides the `droid` provider but registers no usage
+  // RPC; the host answers rpc.unavailable. The FSC half reads unknown, and the
+  // keyring-backed account quota still populates the block.
+  const query = {
+    usage: async () => { throw { type: "rpc.unavailable" } },
+  }
+  const result = await checkDroidUsage(query, ["ses_1"], {
+    accountQuota: async () => ({
+      windows: [{ label: "Core · weekly", percent: 7, resetsAt: null, valueLabel: null }],
+    }),
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.windows?.[0]?.label, "Session FSC")
+  assert.equal(result.windows?.[0]?.valueLabel, "unknown")
+  assert.equal(result.windows?.find(w => w.label === "Core · weekly")?.percent, 7)
+  assert.match(result.status, /session tracking unavailable/)
 })
 
 test("checkDroidUsage without credential reports quota unavailable, not failed", async () => {

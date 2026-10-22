@@ -11,8 +11,10 @@
 //   - zhipuai-coding-plan GET https://open.bigmodel.cn/api/monitor/usage/quota/limit (API key)
 //   - minimax-coding-plan / minimax-cn-coding-plan coding_plan/remains endpoints
 //   - openrouter    GET https://openrouter.ai/api/v1/credits (API key)
-//   - ollama-cloud  session cookie + HTML scrape of https://ollama.com/settings
-//                   (cookie from a secure local JSON file, never env/logs)
+//   - ollama-cloud  API key → https://ollama.com/api/balance (legacy session/
+//                   weekly limits or the flat monthly dollar allowance), with a
+//                   session-cookie scrape of https://ollama.com/settings as a
+//                   fallback (cookie from a secure local JSON file, never logs)
 //   - github-copilot / github-copilot-addon  copilot_internal/user quota snapshots
 //   - google        Gemini CLI / Antigravity OAuth refresh + cloudcode-pa
 //                   v1internal quota RPCs (per-model remaining fractions)
@@ -22,12 +24,17 @@
 //   - devin         opencode-devin-v2 seat quota via Codeium GetUserStatus RPC
 //                   (key from that plugin's credentials.json; shown only when
 //                   the devin plugin is installed and a devin model exists)
-//   - droid         opencode-droid-v2 tracked per-session FSC via the plugin's
-//                   own usage RPC (no account quota exists; shown only when
-//                   the droid plugin is installed and a droid model exists)
+//   - droid         Factory subscription: session-tracked FSC via
+//                   opencode-droid-v2's usage RPC plus account quota from the
+//                   official Factory billing-limits endpoint (CLI keyring or
+//                   saved web credential). Shown when either droid plugin
+//                   (opencode-droid-v2 / opencode-droid-direct) is installed
+//                   and a droid model exists; the direct plugin has no RPC, so
+//                   it contributes account quota only.
 //
 // Credentials resolve via the OpenCode V2 credential DB, ~/.local/share/opencode/auth.json,
-// env vars and .env files; ollama-cloud/cursor use secure JSON files. Secrets are
+// env vars and .env files; cursor uses a secure JSON file, and ollama-cloud accepts its
+// API key the same way plus an optional session cookie from a secure JSON file. Secrets are
 // never logged or returned — results carry status only.
 
 import { resolveCredential, readSecureProviderJson, readDevinCredentials, authJsonEntry } from "./credentials.js"
@@ -688,27 +695,100 @@ export async function fetchOpenRouterCredits(apiKey: string, fetchImpl: FetchLik
   return windows
 }
 
-// ── Ollama Cloud (session cookie + settings page scrape) ──
+// ── Ollama Cloud (API key balance API; session-cookie scrape as fallback) ──
 
 export const OLLAMA_CLOUD_ALIASES = ["ollama-cloud", "ollama"]
-export const OLLAMA_CLOUD_ENV_KEYS: string[] = [] // cookie comes from a secure local JSON file
+export const OLLAMA_CLOUD_ENV_KEYS = ["OLLAMA_CLOUD_API_KEY", "OLLAMA_API_KEY"]
+export const OLLAMA_CLOUD_BALANCE_URL = "https://ollama.com/api/balance"
 
 export interface OllamaCloudCredential {
+  apiKey: string | null
   cookie: string | null
+}
+
+/**
+ * API key first (OpenCode credential store → auth.json → env → .env, then the
+ * plugin's own secure JSON), session cookie second. The cookie only feeds the
+ * HTML fallback when no API key is configured or the key is rejected.
+ */
+export function resolveOllamaCloudCredential(resolve: CredentialResolver = resolveCredential): OllamaCloudCredential {
+  // resolveCredential reads the OpenCode provider credential store first
+  // (integration id "ollama-cloud"), then auth.json, env and .env.
+  const resolved = resolve({ aliases: OLLAMA_CLOUD_ALIASES, envKeys: OLLAMA_CLOUD_ENV_KEYS }).value
+  const data = readSecureProviderJson("ollama-cloud")
+  const apiKey = nonEmptyString(resolved) ?? nonEmptyString(data?.apiKey ?? data?.api_key)
+  const cookie = nonEmptyString(data?.cookie ?? data?.session)
+  return { apiKey, cookie }
 }
 
 /** Cookie from the plugin's own secure file or OpenChamber's shared one. */
 export function resolveOllamaCloudCookie(): string | null {
-  const data = readSecureProviderJson("ollama-cloud")
-  const cookie = nonEmptyString(data?.cookie ?? data?.session)
-  return cookie ?? null
+  return resolveOllamaCloudCredential().cookie
 }
 
 /**
- * Parse https://ollama.com/settings HTML into usage windows. Fragile by design.
- * New billing (Sept 2026): "Monthly usage" meter, "$X of $Y used", reset via
- * data-time, plan badge after "Included usage", plus "Balance remaining".
- * Legacy billing: Session/Weekly percentages and "Premium requests N / M".
+ * Parse https://ollama.com/api/balance. Two billing shapes:
+ *   - flat monthly allowance (new billing): included.balance_usd +
+ *     allowance_usd + period.until, e.g. $60/month
+ *   - legacy plans: included.session / included.weekly with remaining_percent
+ *     (0-100 remaining) and resets_at
+ * purchased.balance_usd is extra credit in both shapes. `percent` in the
+ * result is always "used", matching every other provider.
+ */
+export function parseOllamaBalance(payload: unknown): UsageWindow[] {
+  const root = asObject(payload)
+  const included = asObject(root?.included)
+  if (!root || !included) return []
+  const out: UsageWindow[] = []
+  const balance = toNumber(included.balance_usd)
+  const allowance = toNumber(included.allowance_usd)
+  if (balance != null && allowance != null && allowance > 0) {
+    const period = asObject(included.period)
+    out.push(percentWindow("Monthly", clampPct(((allowance - balance) / allowance) * 100),
+      period?.until, `$${fmtMoney(balance)} / $${fmtMoney(allowance)} left`))
+  }
+  const legacy: Array<[string, string]> = [["session", "Session"], ["weekly", "Weekly"]]
+  for (const [key, label] of legacy) {
+    const limit = asObject(included[key])
+    const remaining = toNumber(limit?.remaining_percent)
+    if (remaining == null) continue
+    // Percent windows stay label-free: the UI renders used/remaining from
+    // `percent` according to the display mode, so a "% left" label would lie
+    // in "used" mode.
+    out.push(percentWindow(label, clampPct(100 - clampPct(remaining)), limit?.resets_at))
+  }
+  const credit = toNumber(asObject(root.purchased)?.balance_usd)
+  if (credit != null && credit > 0) {
+    out.push({ label: "Extra", percent: null, resetsAt: null, valueLabel: `$${fmtMoney(credit)} left` })
+  }
+  return out
+}
+
+const OLLAMA_API_KEY_REJECTED = "Ollama Cloud API key rejected — update OLLAMA_CLOUD_API_KEY"
+const OLLAMA_RATE_LIMITED = "Ollama Cloud rate limit reached — try again shortly"
+
+export async function fetchOllamaCloudBalance(apiKey: string, fetchImpl: FetchLike = fetch): Promise<UsageWindow[]> {
+  const response = await fetchWithTimeout(OLLAMA_CLOUD_BALANCE_URL, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+  }, fetchImpl)
+  if (response.status === 429) throw new Error(OLLAMA_RATE_LIMITED)
+  if (!response.ok) {
+    throw await errorFrom(response, "Ollama Cloud", response.status === 403 || response.status === 401
+      ? OLLAMA_API_KEY_REJECTED
+      : undefined)
+  }
+  const windows = parseOllamaBalance(await response.json().catch(() => null))
+  if (windows.length === 0) throw new Error("Ollama Cloud balance data could not be parsed")
+  return windows
+}
+
+/**
+ * Parse https://ollama.com/settings HTML into usage windows. Fragile by design;
+ * only used when no API key is available. New billing (Sept 2026): "Monthly
+ * usage" meter, "$X of $Y used", reset via data-time, plan badge after
+ * "Included usage", plus "Balance remaining". Legacy billing: Session/Weekly
+ * percentages and "Premium requests N / M".
  */
 export function parseOllamaSettingsHtml(html: string): UsageWindow[] {
   const out: UsageWindow[] = []
@@ -748,6 +828,18 @@ export function parseOllamaSettingsHtml(html: string): UsageWindow[] {
   return out
 }
 
+const OLLAMA_COOKIE_EXPIRED = "Ollama Cloud cookie expired — update the saved session cookie or use an API key"
+
+/**
+ * Signed-out requests are 303'd to /signin, and the sign-in page itself answers
+ * 200, so a status check alone sees "OK" and the scrape then finds nothing.
+ */
+function isOllamaSignIn(response: Response, html: string): boolean {
+  const finalUrl = typeof response.url === "string" ? response.url : ""
+  if (/\/signin(?:[/?#]|$)/i.test(finalUrl)) return true
+  return /<title>\s*sign\s*in\s*<\/title>/i.test(html)
+}
+
 export async function fetchOllamaCloudUsage(cookie: string, fetchImpl: FetchLike = fetch): Promise<UsageWindow[]> {
   const response = await fetchWithTimeout("https://ollama.com/settings", {
     method: "GET",
@@ -757,13 +849,16 @@ export async function fetchOllamaCloudUsage(cookie: string, fetchImpl: FetchLike
       "Accept-Encoding": "identity",
     },
   }, fetchImpl)
+  if (response.status >= 300 && response.status < 400) throw new Error(OLLAMA_COOKIE_EXPIRED)
   if (!response.ok) {
     throw await errorFrom(response, "Ollama Cloud", response.status === 403 || response.status === 401
-      ? "Ollama Cloud cookie expired — update the saved session cookie"
+      ? OLLAMA_COOKIE_EXPIRED
       : undefined)
   }
-  const windows = parseOllamaSettingsHtml(await response.text())
-  if (windows.length === 0) throw new Error("Ollama Cloud usage data could not be parsed")
+  const html = await response.text()
+  if (isOllamaSignIn(response, html)) throw new Error(OLLAMA_COOKIE_EXPIRED)
+  const windows = parseOllamaSettingsHtml(html)
+  if (windows.length === 0) throw new Error("Ollama Cloud usage data could not be parsed — the saved cookie may be stale or the settings page layout changed")
   return windows
 }
 
@@ -1616,7 +1711,8 @@ export const PROVIDERS: readonly ProviderSpec[] = [
   { id: "cursor", name: "Cursor", aliases: CURSOR_ALIASES, envKeys: CURSOR_ENV_KEYS },
   { id: "command-code", name: "Command Code", aliases: COMMAND_CODE_ALIASES, envKeys: COMMAND_CODE_ENV_KEYS },
   { id: "devin", name: "Devin", aliases: DEVIN_ALIASES, envKeys: DEVIN_ENV_KEYS },
-  // No credential/env: data comes from the opencode-droid-v2 plugin RPC.
+  // No credential/env: data comes from a droid plugin — FSC via the
+  // opencode-droid-v2 usage RPC, account quota via the Factory billing endpoint.
   { id: "droid", name: "Droid (Factory)", aliases: ["droid", "factory"], envKeys: [] },
 ]
 
@@ -1720,13 +1816,30 @@ export async function checkProviderUsage(
     error: message,
   })
 
-  // Providers that manage their own credentials outside the generic resolver.
+  // Ollama Cloud manages its credentials outside the generic resolver: the
+  // API key comes from the OpenCode credential store / auth.json / env / .env,
+  // with a session-cookie HTML scrape only as a fallback.
   if (spec.id === "ollama-cloud") {
-    const cookie = resolveOllamaCloudCookie()
-    if (!cookie) return finishError(false, `${spec.name} — not configured (no saved cookie)`)
+    const { apiKey, cookie } = resolveOllamaCloudCredential(getCredential)
+    if (!apiKey && !cookie) return finishError(false, `${spec.name} — not configured (no API key or saved cookie)`)
+    const ok = (windows: UsageWindow[]): ProviderUsageResult => ({
+      providerId: spec.id,
+      providerName: spec.name,
+      configured: true,
+      ok: true,
+      status: summarize(spec.name, windows),
+      windows,
+    })
     try {
-      const windows = await fetchOllamaCloudUsage(cookie, fetchImpl)
-      return { providerId: spec.id, providerName: spec.name, configured: true, ok: true, status: summarize(spec.name, windows), windows }
+      if (apiKey) {
+        try {
+          return ok(await fetchOllamaCloudBalance(apiKey, fetchImpl))
+        } catch (err) {
+          const rejected = err instanceof Error && err.message === OLLAMA_API_KEY_REJECTED
+          if (!cookie || !rejected) throw err
+        }
+      }
+      return ok(await fetchOllamaCloudUsage(cookie as string, fetchImpl))
     } catch (err) {
       return finishError(true, err instanceof Error ? err.message : "Request failed")
     }
@@ -1751,8 +1864,8 @@ export async function checkProviderUsage(
     }
   }
 
-  // Droid has no credential or HTTP endpoint: session-tracked FSC is read via
-  // the opencode-droid-v2 plugin RPC in the TUI (checkDroidUsage in
+  // Droid has no credential or HTTP endpoint of its own: session-tracked FSC
+  // is read via the opencode-droid-v2 plugin RPC in the TUI (checkDroidUsage in
   // droid-usage.ts). Never route it through the generic credential resolver.
   if (spec.id === "droid") {
     return finishError(false, `${spec.name} — session-tracked usage requires the opencode-droid-v2 plugin RPC`)

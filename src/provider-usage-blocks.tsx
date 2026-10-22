@@ -142,7 +142,8 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
   }
 
   // ── Plugin gate (Devin + Droid): plugin list + enabled model, scoped to
-  // the live location. Both providers share one plugin.list poll.
+  // the live location. Devin requires opencode-devin-v2; Droid accepts either
+  // opencode-droid-v2 or opencode-droid-direct. Both share one plugin.list poll.
   const devinEnabled = enabledIds.includes("devin")
   const droidEnabled = enabledIds.includes("droid")
   const gateEnabled = devinEnabled || droidEnabled
@@ -212,7 +213,9 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
     enabledIds.map(id => ({ id, loading: false, result: null })),
   )
 
-  // ── Droid: session-family tracked FSC via the opencode-droid-v2 RPC ──
+  // ── Droid: session-family tracked FSC via the opencode-droid-v2 RPC
+  // (absent under opencode-droid-direct, which reports no per-session usage;
+  // the account-quota source below still populates the block) ──
 
   /** Family scope: child sessions stand alone; root sessions include subagent children. */
   const droidFamily = (): string[] => {
@@ -232,6 +235,8 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
     // Capability boundary: the installed client typings predate client.rpc,
     // but OpenCode >= 2.0.18 exposes it at runtime. No HTTP fallback exists —
     // there is no unauthenticated usage endpoint and credentials are never read.
+    // Only opencode-droid-v2 registers this RPC; under opencode-droid-direct the
+    // call above throws rpc.unavailable and the block keeps the account quota.
     const client = context.client as unknown as { rpc?: (definition: unknown) => unknown }
     if (typeof client.rpc !== "function") return null
     try {
@@ -452,8 +457,9 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
                               displayMode() === "remaining" ? 100 - win.percent! : win.percent!
                             const percentSuffix = () =>
                               ` ${Math.round(shownPercent())}%${displayMode() === "remaining" ? ` ${t("left")}` : ""}`
+                            const resetText = () => (win.resetsAt ? formatResetDuration(win.resetsAt) : "")
                             const layout = () => {
-                              const reset = !isDollarPool && win.resetsAt ? formatResetDuration(win.resetsAt) : ""
+                              const reset = resetText()
                               return providerRowLayout(
                                 contentWidth(),
                                 label,
@@ -463,14 +469,23 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
                               )
                             }
                             // Dollar pools render "Monthly: [bar] N% left" plus a
-                            // second line "[credits]$/[allowance]$"; other windows
-                            // keep " · resets <duration>".
+                            // second line "[credits]$/[allowance]$ · resets <duration>";
+                            // other windows keep " · resets <duration>" inline.
                             const poolCredits = isDollarPool
                               ? (displayMode() === "remaining"
                                 ? dollarPoolRemaining(win.valueLabel)
                                 : Math.max(0, totalDollars(win.valueLabel) - (dollarPoolRemaining(win.valueLabel) ?? 0)))
                               : null
                             const poolAllowance = isDollarPool ? totalDollars(win.valueLabel) : null
+                            const poolLine = () =>
+                              `${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`
+                            const poolReset = () => {
+                              const reset = resetText()
+                              if (!reset) return ""
+                              const text = ` · ${t("providerResets")} ${reset}`
+                              const room = contentWidth() - visualWidth(poolLine())
+                              return visualWidth(text) <= room ? text : ""
+                            }
                             return (
                               <Show when={!isDollarPool} fallback={
                                 <box flexDirection="column">
@@ -482,8 +497,11 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
                                   </text>
                                   <text>
                                     <span style={{ fg: winColor() } as any}>
-                                      {`${shortDollars(poolCredits ?? 0)}$/${shortDollars(poolAllowance ?? 0)}$`}
+                                      {poolLine()}
                                     </span>
+                                    {poolReset() ? (
+                                      <span style={{ fg: dimColor() } as any}>{poolReset()}</span>
+                                    ) : null}
                                   </text>
                                 </box>
                               }>

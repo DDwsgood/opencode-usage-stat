@@ -11,6 +11,10 @@ import {
   parseMiniMaxUsage,
   parseOpenRouterCredits,
   parseOllamaSettingsHtml,
+  parseOllamaBalance,
+  fetchOllamaCloudBalance,
+  fetchOllamaCloudUsage,
+  OLLAMA_CLOUD_BALANCE_URL,
   buildCopilotWindows,
   parseCursorUsage,
   parseXaiUsage,
@@ -527,6 +531,79 @@ test("parseOllamaSettingsHtml new billing wins over legacy scrapes", () => {
   const windows = parseOllamaSettingsHtml(html)
   assert.deepEqual(windows.map(w => w.label), ["Monthly"])
   assert.equal(windows[0].percent, 50)
+})
+
+test("parseOllamaBalance reads the flat monthly allowance (new billing)", () => {
+  const windows = parseOllamaBalance({
+    included: { balance_usd: 72.5, allowance_usd: 100, period: { from: "2026-09-15T09:30:00Z", until: "2026-10-15T09:30:00Z" } },
+    purchased: { balance_usd: 25 },
+  })
+  assert.equal(windows.length, 2)
+  assert.equal(windows[0].label, "Monthly")
+  assert.equal(windows[0].percent?.toFixed(2), "27.50")
+  assert.equal(windows[0].resetsAt, "2026-10-15T09:30:00.000Z")
+  assert.equal(windows[0].valueLabel, "$72.50 / $100.00 left")
+  assert.equal(windows[1].label, "Extra")
+  assert.equal(windows[1].valueLabel, "$25.00 left")
+  assert.deepEqual(parseOllamaBalance({}), [])
+})
+
+test("parseOllamaBalance reads legacy session/weekly remaining percent", () => {
+  const windows = parseOllamaBalance({
+    included: {
+      session: { remaining_percent: 98.82, resets_at: "2026-10-22T18:00:00Z" },
+      weekly: { remaining_percent: 50.03, resets_at: "2026-10-26T00:00:00Z" },
+    },
+    purchased: { balance_usd: 0 },
+  })
+  assert.deepEqual(windows.map(w => w.label), ["Session", "Weekly"])
+  assert.equal(windows[0].percent?.toFixed(2), "1.18")
+  assert.equal(windows[0].valueLabel, null)
+  assert.equal(windows[0].resetsAt, "2026-10-22T18:00:00.000Z")
+  assert.equal(windows[1].percent?.toFixed(2), "49.97")
+})
+
+test("checkProviderUsage ollama-cloud queries the balance API with the OpenCode key", async () => {
+  let seenUrl = ""
+  let seenAuth = ""
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seenUrl = url
+    seenAuth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "")
+    return {
+      ok: true,
+      status: 200,
+      url,
+      json: async () => ({
+        included: { session: { remaining_percent: 75, resets_at: "2026-10-01T07:00:00Z" }, weekly: { remaining_percent: 40, resets_at: "2026-10-05T00:00:00Z" } },
+        purchased: { balance_usd: 25 },
+      }),
+      text: async () => "{}",
+    } as Response
+  }) as unknown as typeof fetch
+  const result = await checkProviderUsage("ollama-cloud", fetchImpl, fakeCredential("test-key"))
+  assert.equal(result.ok, true)
+  assert.equal(seenUrl, OLLAMA_CLOUD_BALANCE_URL)
+  assert.equal(seenAuth, "Bearer test-key")
+  assert.deepEqual(result.windows?.map(w => w.label), ["Session", "Weekly", "Extra"])
+})
+
+test("fetchOllamaCloudBalance reports a rejected key without leaking it", async () => {
+  const fetchImpl = (async () => ({
+    ok: false, status: 401, json: async () => ({}), text: async () => JSON.stringify({ error: "invalid credentials" }),
+  }) as Response) as unknown as typeof fetch
+  await assert.rejects(fetchOllamaCloudBalance("secret-key", fetchImpl), (err: Error) => {
+    assert.match(err.message, /API key rejected/)
+    assert.equal(err.message.includes("secret-key"), false)
+    return true
+  })
+})
+
+test("fetchOllamaCloudUsage reports an expired cookie instead of a parse failure", async () => {
+  const signIn = `<!doctype html><html><head><title>Sign in</title></head><body>Sign in</body></html>`
+  const fetchImpl = (async () => ({
+    ok: true, status: 200, url: "https://ollama.com/signin", text: async () => signIn, json: async () => ({}),
+  }) as Response) as unknown as typeof fetch
+  await assert.rejects(fetchOllamaCloudUsage("__Secure-session=stale", fetchImpl), /cookie expired/)
 })
 
 test("buildCopilotWindows computes used percent from entitlement/remaining", () => {
