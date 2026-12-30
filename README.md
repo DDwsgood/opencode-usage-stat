@@ -7,7 +7,7 @@ Token usage statistics and polished offline HTML dashboards for **OpenCode V2** 
 - the real-time **TUI sidebar** (token / cache / performance stats for the current session) from the tokenwatch lineage, and
 - the **polished self-contained session & cumulative HTML dashboards** (model logos, ECharts, interactive background) from the original usage-stat.
 
-It also adds an opt-in **Provider Usage** sidebar block with 19 integrations, including **OpenCode Go**, **Codex**, **Claude**, **Ollama Cloud**, **Command Code**, and tracked **Droid / Factory** consumption (~15 s timeout, auto-refresh every 2 minutes). Plugin-backed Devin and Droid rows additionally require their provider plugin (Devin: `opencode-devin-v2`; Droid: `opencode-droid-v2` or `opencode-droid-direct`) and an enabled model at the current location.
+It also adds an opt-in **Provider Usage** sidebar block with 20 integrations, including **OpenCode Go**, **Codex**, **Claude**, **Vercel Token Pass**, **Ollama Cloud**, **Command Code**, and tracked **Droid / Factory** consumption (~15 s timeout, auto-refresh every 2 minutes). Plugin-backed Devin and Droid rows additionally require their provider plugin (Devin: `opencode-devin-v2`; Droid: `opencode-droid-v2` or `opencode-droid-direct`) and an enabled model at the current location.
 
 Everything runs locally. V2 has no `opencode db` CLI, so all aggregation uses the V2 client (`@opencode-ai/client` OpenCodeClient, exposed as `context.client`) — sessions and messages are fetched through the V2 API (cursor-paginated `session.list` / `message.list`) and folded into the same report contract the dashboards expect.
 
@@ -69,7 +69,7 @@ Single self-contained HTML files (ECharts, background, icons, styles embedded). 
 After the package is published, install and configure both entrypoints globally:
 
 ```bash
-opencode2 plugin add opencode-usage-stat@2.7.0
+opencode2 plugin add opencode-usage-stat@2.8.0
 ```
 
 Or clone and build from source:
@@ -115,6 +115,7 @@ Provider usage checks are disabled by default. Enable them explicitly in the TUI
           "minimax-coding-plan": false,
           "minimax-cn-coding-plan": false,
           "openrouter": true,
+          "vercel": false,
           "ollama-cloud": false,
           "github-copilot": false,
           "github-copilot-addon": false,
@@ -148,6 +149,7 @@ Only providers set to `true` are queried. The plugin reads credentials **at runt
 | `minimax-coding-plan` | MiniMax Coding Plan (intl) | API key |
 | `minimax-cn-coding-plan` | MiniMax Coding Plan (CN) | API key |
 | `openrouter` | OpenRouter | API key |
+| `vercel` | Vercel Token Pass | AI Gateway API key (`AI_GATEWAY_API_KEY` / `VERCEL_AI_GATEWAY_API_KEY`, OpenCode `provider.vercel.options.apiKey`, secure `vercel.json`, or credential DB / `auth.json`) |
 | `ollama-cloud` | Ollama Cloud | API key (OpenCode `ollama-cloud` credential, `OLLAMA_CLOUD_API_KEY` / `OLLAMA_API_KEY`); optional session cookie fallback |
 | `github-copilot` / `github-copilot-addon` | GitHub Copilot | OAuth access token |
 | `google` | Google Gemini / Antigravity | OAuth refresh token (auth.json / antigravity-accounts.json) |
@@ -180,6 +182,7 @@ Resolution order (per provider):
    - z.ai: `ZAI_API_KEY`; Zhipu: `ZHIPUAI_CODING_PLAN_API_KEY` / `ZHIPU_API_KEY`
    - MiniMax: `MINIMAX_CODING_PLAN_API_KEY`; MiniMax CN: `MINIMAX_CN_CODING_PLAN_API_KEY`
    - OpenRouter: `OPENROUTER_API_KEY`
+   - Vercel Token Pass: `AI_GATEWAY_API_KEY` or `VERCEL_AI_GATEWAY_API_KEY`
    - Command Code: `COMMAND_CODE_API_KEY` or `COMMANDCODE_API_KEY`
 4. **Provider CLI auth files**:
    - Command Code: `~/.commandcode/auth.json` (`{"apiKey": "..."}`)
@@ -188,13 +191,17 @@ Resolution order (per provider):
    - Ollama Cloud API key: OpenCode provider credential `ollama-cloud` (credential DB / `auth.json`), `OLLAMA_CLOUD_API_KEY` / `OLLAMA_API_KEY`, or `{"apiKey": "..."}` in `~/.config/openchamber/quota/ollama-cloud.json` / `~/.config/opencode/usage-stat/ollama-cloud.json`
    - Ollama Cloud session cookie (fallback only, when no API key works): `{"cookie": "..."}` in either JSON file above
    - Cursor access token: `~/.config/openchamber/quota/cursor.json` (`{"accessToken": "..."}`) or `~/.config/opencode/usage-stat/cursor.json`
-6. **Safe `.env` parse** (no shell evaluation): `~/.env`, then ancestor directories of the working directory, then an inferred WSL Windows home `.env` — no hardcoded user paths.
+   - Vercel AI Gateway API key: `~/.config/openchamber/quota/vercel.json` (`{"apiKey": "..."}`) or `~/.config/opencode/usage-stat/vercel.json`
+6. **OpenCode config `provider.<id>.options.apiKey`** — for Vercel Token Pass, reads `provider.vercel.options.apiKey` from `$OPENCODE_CONFIG`, project `opencode.json(c)` / `.opencode/opencode.json(c)`, or global `~/.config/opencode/opencode.json(c)` (read-only)
+7. **Safe `.env` parse** (no shell evaluation): `~/.env`, then ancestor directories of the working directory, then an inferred WSL Windows home `.env` — no hardcoded user paths.
 
 **Codex note:** Codex quota uses the OpenCode V2 **OAuth access token** from SQLite/auth.json (with optional `ChatGPT-Account-Id` header) — **not a cookie**. Do not hardcode API keys in plugin configuration or source.
 
 **Claude note:** Claude subscription quota uses the same Anthropic OAuth endpoint as Claude Code (`api.anthropic.com/api/oauth/usage`). It requires an OAuth token from `auth.json`; plain API keys will not work.
 
 **Google note:** refreshing the Gemini/Antigravity access token needs a Google **installed-application** OAuth client supplied via `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (e.g. the Gemini CLI's public client credentials). Without them the `google` provider reports a configuration error instead of querying quotas.
+
+**Vercel Token Pass note:** quota comes from `GET https://ai-gateway.vercel.sh/v1/credits` using an AI Gateway API key (not a Vercel platform access/CLI token). The row shows only the used percentages for the current 5-hour window and the monthly Token Pass allowance, each with its UTC reset time; Token Pass dollar amounts are not API-equivalent credits and are not displayed. If the team has no active Token Pass, the row reports that instead of showing AI Gateway credits.
 
 **Devin note:** the `devin` row appears only when *all three* hold: `providerUsage.devin` is `true`, the `opencode-devin-v2` plugin is installed at the current location, and an enabled `devin` provider model exists there. Quota comes from the Devin seat-management `GetUserStatus` RPC using the API key stored by that plugin; nothing is written.
 
@@ -208,6 +215,11 @@ Resolution order (per provider):
   When resolved, the row shows real standard/core windows with used-percent and reset times, plus the extra-usage cash balance (USD, not FSC). The legacy `/api/organization/subscription/usage` endpoint is not the source of these rate-limit bars. Without a credential, account quota is reported as unavailable rather than fabricated; a failed fetch or a keyring refresh rejection is shown as unknown. An `X-Factory-Org-Id` header is sent only when a credential carries an organization ID (the keyring's `active_organization_id`), matching the CLI.
 
 No Factory credentials are ever logged; the only write this plugin performs is refreshing the CLI keyring's own token pair back into the same file when it expires. Requests use `redirect: "manual"` and never echo error bodies. An old host without plugin RPC support reports that limitation.
+
+### Changes in 2.8.0
+
+- Add the **Vercel Token Pass** provider (`providerUsage.vercel`): queries `GET https://ai-gateway.vercel.sh/v1/credits` with an AI Gateway API key (including `provider.vercel.options.apiKey` from OpenCode config) and shows used/remaining percentages for the 5-hour window and monthly allowance with reset times. Token Pass dollar amounts are not displayed.
+- Provider Usage expanded rows now show only the reset duration (for example `· 4h`) instead of a `resets` label, reducing wrapping in narrow sidebars.
 
 ### Changes in 2.7.0
 

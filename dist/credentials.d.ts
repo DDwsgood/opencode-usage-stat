@@ -21,6 +21,10 @@ export declare function authJsonEntry(aliases: string[]): AuthEntry | null;
  *   2. ~/.config/opencode/usage-stat/<id>.json (this plugin's own store, 0600)
  */
 export declare function readSecureProviderJson(providerId: string): Record<string, unknown> | null;
+/** OpenCode config files that may carry a provider's `options.apiKey`. */
+export declare function openCodeConfigPaths(): string[];
+/** Read `provider.<id>.options.apiKey` from OpenCode config files (read-only). */
+export declare function readOpenCodeProviderApiKey(providerId: string): string | null;
 export interface DevinCredentials {
     apiKey: string | null;
     apiServerUrl: string | null;

@@ -5,7 +5,7 @@ import { memo as _$memo3 } from "@opentui/solid";
 import { createComponent as _$createComponent3 } from "@opentui/solid";
 import { createSignal as createSignal3, createEffect as createEffect3 } from "solid-js";
 
-// node_modules/@opencode-ai/plugin/dist/tui/plugin.js
+// node_modules/.pnpm/@opencode-ai+plugin@0.0.0-beta-17498_@opencode-ai+theme@0.0.0-beta-17498_typescript@5.9_e6ba72fc5039513fbafa4a5d4232cb21/node_modules/@opencode-ai/plugin/dist/tui/plugin.js
 function define(plugin2) {
   return plugin2;
 }
@@ -785,7 +785,6 @@ var zh = {
   providerNotConfigured: "\u672A\u914D\u7F6E",
   providerRefreshing: "\u5237\u65B0\u4E2D\u2026",
   providerError: "\u4E0D\u53EF\u7528",
-  providerResets: "\u91CD\u7F6E",
   providerEnableHint: "\u901A\u8FC7\u63D2\u4EF6\u914D\u7F6E\u542F\u7528\uFF1AproviderUsage.<id> = true",
   displayUsed: "\u5DF2\u7528",
   displayRemaining: "\u5269\u4F59",
@@ -881,7 +880,6 @@ var en = {
   providerNotConfigured: "Not configured",
   providerRefreshing: "Refreshing\u2026",
   providerError: "Unavailable",
-  providerResets: "Resets",
   providerEnableHint: "enable via plugin config: providerUsage.<id> = true",
   displayUsed: "used",
   displayRemaining: "remaining",
@@ -1031,6 +1029,85 @@ function readSecureProviderJson(providerId) {
       if (!content) continue;
       const parsed = JSON.parse(content);
       if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+    }
+  }
+  return null;
+}
+function stripJsonComments(input) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      out += char;
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      out += char;
+      continue;
+    }
+    if (char === "/" && next === "/") {
+      while (i < input.length && input[i] !== "\n") i++;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+function openCodeConfigPaths() {
+  const paths = [];
+  const explicit = process.env.OPENCODE_CONFIG?.trim();
+  if (explicit) paths.push(explicit);
+  try {
+    let dir = process.cwd();
+    for (let i = 0; i < 10 && dir; i++) {
+      paths.push(
+        join3(dir, "opencode.json"),
+        join3(dir, "opencode.jsonc"),
+        join3(dir, ".opencode", "opencode.json"),
+        join3(dir, ".opencode", "opencode.jsonc")
+      );
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+  }
+  paths.push(
+    join3(getConfigHome(), "opencode", "opencode.json"),
+    join3(getConfigHome(), "opencode", "opencode.jsonc")
+  );
+  return [...new Set(paths)];
+}
+function readOpenCodeProviderApiKey(providerId) {
+  for (const file of openCodeConfigPaths()) {
+    try {
+      if (!existsSync3(file)) continue;
+      const raw = readFileSync3(file, "utf8");
+      const parsed = JSON.parse(stripJsonComments(raw));
+      if (!parsed || typeof parsed !== "object") continue;
+      const providers = parsed.provider;
+      if (!providers || typeof providers !== "object") continue;
+      const provider = providers[providerId];
+      if (!provider || typeof provider !== "object") continue;
+      const options = provider.options;
+      if (!options || typeof options !== "object") continue;
+      const opts = options;
+      const value = opts.apiKey ?? opts.api_key ?? opts.key;
+      if (typeof value === "string" && value.trim()) return value.trim();
     } catch {
     }
   }
@@ -1725,6 +1802,57 @@ async function fetchOpenRouterCredits(apiKey, fetchImpl = fetch) {
   }
   const windows = parseOpenRouterCredits(await response.json().catch(() => null));
   if (windows.length === 0) throw new Error("OpenRouter credit data could not be parsed");
+  return windows;
+}
+var VERCEL_ALIASES = ["vercel", "ai-gateway", "vercel-ai-gateway"];
+var VERCEL_ENV_KEYS = ["AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_API_KEY"];
+var VERCEL_CREDITS_URL = "https://ai-gateway.vercel.sh/v1/credits";
+function parseVercelCredits(payload) {
+  const data = asObject(payload);
+  const pass = asObject(data?.token_pass);
+  if (!pass) return [];
+  const out = [];
+  const window = asObject(pass.window);
+  const limit = toNumber(window?.limit);
+  const used = toNumber(window?.used);
+  if (limit != null && limit > 0 && used != null) {
+    out.push(percentWindow("5h", used / limit * 100, window?.resets_at));
+  }
+  const granted = toNumber(pass.granted);
+  const remaining = toNumber(pass.remaining);
+  if (granted != null && granted > 0 && remaining != null) {
+    const spent = Math.max(0, granted - remaining);
+    out.push(percentWindow("Monthly", spent / granted * 100, pass.resets_at));
+  }
+  return out;
+}
+function resolveVercelCredential(resolved) {
+  if (resolved.value) return resolved.value;
+  const file = readSecureProviderJson("vercel");
+  const fromFile = nonEmptyString(file?.apiKey ?? file?.api_key ?? file?.accessToken ?? file?.token);
+  if (fromFile) return fromFile;
+  return readOpenCodeProviderApiKey("vercel");
+}
+async function fetchVercelUsage(apiKey, fetchImpl = fetch) {
+  const response = await fetchWithTimeout(VERCEL_CREDITS_URL, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json"
+    }
+  }, fetchImpl);
+  if (!response.ok) {
+    const authMessage = response.status === 401 || response.status === 403 ? "Vercel Token Pass authentication failed \u2014 check the AI Gateway API key" : void 0;
+    throw await errorFrom(response, "Vercel", authMessage);
+  }
+  const payload = await response.json().catch(() => null);
+  const data = asObject(payload);
+  if (!data || !("token_pass" in data)) {
+    throw new Error("Vercel Token Pass usage data could not be parsed");
+  }
+  if (data.token_pass == null) throw new Error("No active Vercel Token Pass");
+  const windows = parseVercelCredits(payload);
+  if (windows.length === 0) throw new Error("Vercel Token Pass usage data could not be parsed");
   return windows;
 }
 var OLLAMA_CLOUD_ALIASES = ["ollama-cloud", "ollama"];
@@ -2508,6 +2636,7 @@ var PROVIDERS = [
   { id: "minimax-coding-plan", name: "MiniMax Coding Plan", aliases: MINIMAX_ALIASES, envKeys: MINIMAX_ENV_KEYS },
   { id: "minimax-cn-coding-plan", name: "MiniMax Coding Plan (CN)", aliases: MINIMAX_CN_ALIASES, envKeys: MINIMAX_CN_ENV_KEYS },
   { id: "openrouter", name: "OpenRouter", aliases: OPENROUTER_ALIASES, envKeys: OPENROUTER_ENV_KEYS },
+  { id: "vercel", name: "Vercel Token Pass", aliases: VERCEL_ALIASES, envKeys: VERCEL_ENV_KEYS },
   { id: "ollama-cloud", name: "Ollama Cloud", aliases: OLLAMA_CLOUD_ALIASES, envKeys: OLLAMA_CLOUD_ENV_KEYS },
   { id: "github-copilot", name: "GitHub Copilot", aliases: COPILOT_ALIASES, envKeys: COPILOT_ENV_KEYS },
   { id: "github-copilot-addon", name: "Copilot Add-on", aliases: COPILOT_ALIASES, envKeys: COPILOT_ENV_KEYS },
@@ -2640,7 +2769,7 @@ async function checkProviderUsage(providerId, fetchImpl = fetch, getCredential =
       return finishError(true, err instanceof Error ? err.message : "Request failed");
     }
   }
-  const secret = spec.id === "command-code" ? resolveCommandCodeCredential(resolved) : resolved.value;
+  const secret = spec.id === "command-code" ? resolveCommandCodeCredential(resolved) : spec.id === "vercel" ? resolveVercelCredential(resolved) : resolved.value;
   if (!secret) {
     return finishError(false, "not configured");
   }
@@ -2681,6 +2810,9 @@ async function checkProviderUsage(providerId, fetchImpl = fetch, getCredential =
       case "openrouter":
         windows = await fetchOpenRouterCredits(secret, fetchImpl);
         break;
+      case "vercel":
+        windows = await fetchVercelUsage(secret, fetchImpl);
+        break;
       case "github-copilot":
         windows = await fetchCopilotUsage(secret, false, fetchImpl);
         break;
@@ -2718,11 +2850,11 @@ function summarize(name, windows) {
   const first = windows[0];
   if (!first) return `${name} \u2014 no data`;
   if (first.valueLabel) {
-    if (first.resetsAt) return `${name} \u2014 ${first.valueLabel} \xB7 resets ${formatResetDuration(first.resetsAt)}`;
+    if (first.resetsAt) return `${name} \u2014 ${first.valueLabel} \xB7 ${formatResetDuration(first.resetsAt)}`;
     return `${name} \u2014 ${first.valueLabel}`;
   }
   if (first.percent != null) {
-    const suffix = first.resetsAt ? ` \xB7 resets ${formatResetDuration(first.resetsAt)}` : "";
+    const suffix = first.resetsAt ? ` \xB7 ${formatResetDuration(first.resetsAt)}` : "";
     return `${name} \u2014 ${first.percent.toFixed(0)}%${suffix}`;
   }
   return name;
@@ -3647,6 +3779,7 @@ var PROVIDER_COLORS = {
   "minimax-coding-plan": RGBA2.fromInts(255, 100, 140, 255),
   "minimax-cn-coding-plan": RGBA2.fromInts(230, 90, 130, 255),
   openrouter: RGBA2.fromInts(150, 120, 255, 255),
+  vercel: RGBA2.fromInts(230, 230, 230, 255),
   "ollama-cloud": RGBA2.fromInts(160, 168, 178, 255),
   "github-copilot": RGBA2.fromInts(110, 150, 235, 255),
   "github-copilot-addon": RGBA2.fromInts(130, 165, 250, 255),
@@ -4044,7 +4177,7 @@ function ProviderUsageBlocks(props) {
                             const resetText = () => win.resetsAt ? formatResetDuration(win.resetsAt) : "";
                             const layout = () => {
                               const reset = resetText();
-                              return providerRowLayout(contentWidth(), label, percentSuffix(), reset ? ` \xB7 ${t("providerResets")} ${reset}` : "", reset ? ` \xB7 ${reset}` : "");
+                              return providerRowLayout(contentWidth(), label, percentSuffix(), reset ? ` \xB7 ${reset}` : "", reset ? ` \xB7 ${reset}` : "");
                             };
                             const poolCredits = isDollarPool ? displayMode() === "remaining" ? dollarPoolRemaining(win.valueLabel) : Math.max(0, totalDollars(win.valueLabel) - (dollarPoolRemaining(win.valueLabel) ?? 0)) : null;
                             const poolAllowance = isDollarPool ? totalDollars(win.valueLabel) : null;
@@ -4052,7 +4185,7 @@ function ProviderUsageBlocks(props) {
                             const poolReset = () => {
                               const reset = resetText();
                               if (!reset) return "";
-                              const text2 = ` \xB7 ${t("providerResets")} ${reset}`;
+                              const text2 = ` \xB7 ${reset}`;
                               const room = contentWidth() - visualWidth(poolLine());
                               return visualWidth(text2) <= room ? text2 : "";
                             };

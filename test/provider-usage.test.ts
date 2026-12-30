@@ -10,6 +10,9 @@ import {
   parseZhipuaiUsage,
   parseMiniMaxUsage,
   parseOpenRouterCredits,
+  parseVercelCredits,
+  fetchVercelUsage,
+  VERCEL_CREDITS_URL,
   parseOllamaSettingsHtml,
   parseOllamaBalance,
   fetchOllamaCloudBalance,
@@ -143,6 +146,100 @@ test("parseCodexUsage handles spend control and unlimited credits", () => {
   assert.equal(windows[0].valueLabel, "Unlimited")
   assert.equal(windows[1].label, "Spend Limit")
   assert.equal(windows[1].percent, 24)
+})
+
+// ── Vercel Token Pass ──
+
+test("parseVercelCredits extracts 5h window and monthly allowance", () => {
+  const windows = parseVercelCredits({
+    balance: "5",
+    total_used: "1.25",
+    token_pass: {
+      granted: "150",
+      remaining: "148.75",
+      resets_at: "2027-01-30T08:00:00.000Z",
+      window: {
+        limit: "30",
+        used: "7.5",
+        started_at: "2026-12-30T12:00:00.000Z",
+        resets_at: "2026-12-30T17:00:00.000Z",
+      },
+    },
+  })
+  assert.equal(windows.length, 2)
+  assert.equal(windows[0].label, "5h")
+  assert.equal(windows[0].percent, 25)
+  assert.equal(windows[0].resetsAt, "2026-12-30T17:00:00.000Z")
+  assert.equal(windows[0].valueLabel, null)
+  assert.equal(windows[1].label, "Monthly")
+  assert.ok(Math.abs((windows[1].percent ?? 0) - (1.25 / 150) * 100) < 1e-9)
+  assert.equal(windows[1].resetsAt, "2027-01-30T08:00:00.000Z")
+  assert.equal(windows[1].valueLabel, null)
+  assert.equal(collapsedSummary(windows, "used"), "25%/5h")
+  assert.equal(collapsedSummary(windows, "remaining"), "75%/5h")
+})
+
+test("parseVercelCredits handles null window and missing granted", () => {
+  const noWindow = parseVercelCredits({
+    token_pass: { granted: "5", remaining: "5", resets_at: "2027-01-30T08:00:00.000Z", window: null },
+  })
+  assert.deepEqual(noWindow.map(w => w.label), ["Monthly"])
+  assert.equal(noWindow[0].percent, 0)
+
+  const remainingOnly = parseVercelCredits({ token_pass: { remaining: "3.5", resets_at: "2027-01-30T08:00:00.000Z" } })
+  assert.deepEqual(remainingOnly, [])
+})
+
+test("parseVercelCredits returns [] without active Token Pass", () => {
+  assert.deepEqual(parseVercelCredits(null), [])
+  assert.deepEqual(parseVercelCredits({}), [])
+  assert.deepEqual(parseVercelCredits({ token_pass: null }), [])
+})
+
+test("fetchVercelUsage sends Bearer key and reports inactive pass", async () => {
+  let seenUrl = ""
+  let seenAuth = ""
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seenUrl = url
+    seenAuth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "")
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        token_pass: { granted: "5", remaining: "4.99", resets_at: "2027-01-30T08:00:00.000Z", window: null },
+      }),
+      text: async () => "{}",
+    } as Response
+  }) as unknown as typeof fetch
+  const windows = await fetchVercelUsage("test-vercel-key", fetchImpl)
+  assert.equal(seenUrl, VERCEL_CREDITS_URL)
+  assert.equal(seenAuth, "Bearer test-vercel-key")
+  assert.equal(windows[0].label, "Monthly")
+
+  const inactive = await fetchVercelUsage("test-vercel-key", mockFetch(200, { token_pass: null }))
+    .then(() => null, err => err as Error)
+  assert.equal(inactive?.message, "No active Vercel Token Pass")
+})
+
+test("vercel provider uses injected credential and parses credits", async () => {
+  const fetchImpl = (async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      token_pass: {
+        granted: "150",
+        remaining: "120",
+        resets_at: "2027-01-30T08:00:00.000Z",
+        window: { limit: "30", used: "3", resets_at: "2026-12-30T17:00:00.000Z" },
+      },
+    }),
+    text: async () => "{}",
+  })) as unknown as typeof fetch
+  const result = await checkProviderUsage("vercel", fetchImpl, fakeCredential("vercel-secret"))
+  assert.equal(result.providerName, "Vercel Token Pass")
+  assert.equal(result.ok, true)
+  assert.equal(result.windows?.[0]?.percent, 10)
+  assert.equal(result.windows?.[1]?.percent, 20)
 })
 
 // ── Fetchers with mocked fetch (no network) ──

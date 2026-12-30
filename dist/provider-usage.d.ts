@@ -119,6 +119,28 @@ export declare const OPENROUTER_ENV_KEYS: string[];
 export declare const OPENROUTER_URL = "https://openrouter.ai/api/v1/credits";
 export declare function parseOpenRouterCredits(payload: unknown): UsageWindow[];
 export declare function fetchOpenRouterCredits(apiKey: string, fetchImpl?: FetchLike): Promise<UsageWindow[]>;
+export declare const VERCEL_ALIASES: string[];
+export declare const VERCEL_ENV_KEYS: string[];
+export declare const VERCEL_CREDITS_URL = "https://ai-gateway.vercel.sh/v1/credits";
+export interface VercelCreditsPayload {
+    balance?: unknown;
+    total_used?: unknown;
+    token_pass?: {
+        granted?: unknown;
+        remaining?: unknown;
+        resets_at?: unknown;
+        window?: {
+            limit?: unknown;
+            used?: unknown;
+            started_at?: unknown;
+            resets_at?: unknown;
+        } | null;
+    } | null;
+}
+/** Parse the AI Gateway credits payload into Token Pass quota windows. */
+export declare function parseVercelCredits(payload: unknown): UsageWindow[];
+export declare function resolveVercelCredential(resolved: ResolvedCredential): string | null;
+export declare function fetchVercelUsage(apiKey: string, fetchImpl?: FetchLike): Promise<UsageWindow[]>;
 export declare const OLLAMA_CLOUD_ALIASES: string[];
 export declare const OLLAMA_CLOUD_ENV_KEYS: string[];
 export declare const OLLAMA_CLOUD_BALANCE_URL = "https://ollama.com/api/balance";
@@ -267,7 +289,7 @@ export declare function devinGatePlugins(state: {
     seq: number;
     pluginIds: readonly string[];
 };
-export type ProviderId = "opencode-go" | "deepseek" | "codex" | "claude" | "kimi-for-coding" | "zai-coding-plan" | "zhipuai-coding-plan" | "minimax-coding-plan" | "minimax-cn-coding-plan" | "openrouter" | "ollama-cloud" | "github-copilot" | "github-copilot-addon" | "google" | "xai" | "cursor" | "command-code" | "devin" | "droid";
+export type ProviderId = "opencode-go" | "deepseek" | "codex" | "claude" | "kimi-for-coding" | "zai-coding-plan" | "zhipuai-coding-plan" | "minimax-coding-plan" | "minimax-cn-coding-plan" | "openrouter" | "vercel" | "ollama-cloud" | "github-copilot" | "github-copilot-addon" | "google" | "xai" | "cursor" | "command-code" | "devin" | "droid";
 interface ProviderSpec {
     id: ProviderId;
     name: string;

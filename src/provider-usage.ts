@@ -11,6 +11,8 @@
 //   - zhipuai-coding-plan GET https://open.bigmodel.cn/api/monitor/usage/quota/limit (API key)
 //   - minimax-coding-plan / minimax-cn-coding-plan coding_plan/remains endpoints
 //   - openrouter    GET https://openrouter.ai/api/v1/credits (API key)
+//   - vercel        GET https://ai-gateway.vercel.sh/v1/credits (AI Gateway
+//                   API key) -> Token Pass 5-hour window + monthly allowance
 //   - ollama-cloud  API key → https://ollama.com/api/balance (legacy session/
 //                   weekly limits or the flat monthly dollar allowance), with a
 //                   session-cookie scrape of https://ollama.com/settings as a
@@ -37,7 +39,7 @@
 // API key the same way plus an optional session cookie from a secure JSON file. Secrets are
 // never logged or returned — results carry status only.
 
-import { resolveCredential, readSecureProviderJson, readDevinCredentials, authJsonEntry } from "./credentials.js"
+import { resolveCredential, readSecureProviderJson, readDevinCredentials, authJsonEntry, readOpenCodeProviderApiKey } from "./credentials.js"
 import type { ResolvedCredential } from "./credentials.js"
 import { existsSync, readFileSync } from "node:fs"
 import { randomUUID } from "node:crypto"
@@ -692,6 +694,85 @@ export async function fetchOpenRouterCredits(apiKey: string, fetchImpl: FetchLik
   }
   const windows = parseOpenRouterCredits(await response.json().catch(() => null))
   if (windows.length === 0) throw new Error("OpenRouter credit data could not be parsed")
+  return windows
+}
+
+// ── Vercel Token Pass (AI Gateway credits endpoint) ──
+
+export const VERCEL_ALIASES = ["vercel", "ai-gateway", "vercel-ai-gateway"]
+export const VERCEL_ENV_KEYS = ["AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_API_KEY"]
+export const VERCEL_CREDITS_URL = "https://ai-gateway.vercel.sh/v1/credits"
+
+export interface VercelCreditsPayload {
+  balance?: unknown
+  total_used?: unknown
+  token_pass?: {
+    granted?: unknown
+    remaining?: unknown
+    resets_at?: unknown
+    window?: {
+      limit?: unknown
+      used?: unknown
+      started_at?: unknown
+      resets_at?: unknown
+    } | null
+  } | null
+}
+
+/** Parse the AI Gateway credits payload into Token Pass quota windows. */
+export function parseVercelCredits(payload: unknown): UsageWindow[] {
+  const data = asObject(payload) as VercelCreditsPayload | null
+  const pass = asObject(data?.token_pass)
+  if (!pass) return []
+  const out: UsageWindow[] = []
+
+  const window = asObject(pass.window)
+  const limit = toNumber(window?.limit)
+  const used = toNumber(window?.used)
+  if (limit != null && limit > 0 && used != null) {
+    out.push(percentWindow("5h", (used / limit) * 100, window?.resets_at))
+  }
+
+  const granted = toNumber(pass.granted)
+  const remaining = toNumber(pass.remaining)
+  if (granted != null && granted > 0 && remaining != null) {
+    const spent = Math.max(0, granted - remaining)
+    out.push(percentWindow("Monthly", (spent / granted) * 100, pass.resets_at))
+  }
+
+  return out
+}
+
+export function resolveVercelCredential(resolved: ResolvedCredential): string | null {
+  if (resolved.value) return resolved.value
+  const file = readSecureProviderJson("vercel")
+  const fromFile = nonEmptyString(file?.apiKey ?? file?.api_key ?? file?.accessToken ?? file?.token)
+  if (fromFile) return fromFile
+  return readOpenCodeProviderApiKey("vercel")
+}
+
+export async function fetchVercelUsage(apiKey: string, fetchImpl: FetchLike = fetch): Promise<UsageWindow[]> {
+  const response = await fetchWithTimeout(VERCEL_CREDITS_URL, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    },
+  }, fetchImpl)
+  if (!response.ok) {
+    const authMessage = response.status === 401 || response.status === 403
+      ? "Vercel Token Pass authentication failed — check the AI Gateway API key"
+      : undefined
+    throw await errorFrom(response, "Vercel", authMessage)
+  }
+  const payload = await response.json().catch(() => null)
+  const data = asObject(payload)
+  if (!data || !("token_pass" in data)) {
+    throw new Error("Vercel Token Pass usage data could not be parsed")
+  }
+  if (data.token_pass == null) throw new Error("No active Vercel Token Pass")
+  const windows = parseVercelCredits(payload)
+  if (windows.length === 0) throw new Error("Vercel Token Pass usage data could not be parsed")
   return windows
 }
 
@@ -1682,7 +1763,7 @@ export function devinGatePlugins(
 export type ProviderId =
   | "opencode-go" | "deepseek" | "codex" | "claude" | "kimi-for-coding"
   | "zai-coding-plan" | "zhipuai-coding-plan" | "minimax-coding-plan" | "minimax-cn-coding-plan"
-  | "openrouter" | "ollama-cloud" | "github-copilot" | "github-copilot-addon"
+  | "openrouter" | "vercel" | "ollama-cloud" | "github-copilot" | "github-copilot-addon"
   | "google" | "xai" | "cursor" | "command-code" | "devin" | "droid"
 
 interface ProviderSpec {
@@ -1703,6 +1784,7 @@ export const PROVIDERS: readonly ProviderSpec[] = [
   { id: "minimax-coding-plan", name: "MiniMax Coding Plan", aliases: MINIMAX_ALIASES, envKeys: MINIMAX_ENV_KEYS },
   { id: "minimax-cn-coding-plan", name: "MiniMax Coding Plan (CN)", aliases: MINIMAX_CN_ALIASES, envKeys: MINIMAX_CN_ENV_KEYS },
   { id: "openrouter", name: "OpenRouter", aliases: OPENROUTER_ALIASES, envKeys: OPENROUTER_ENV_KEYS },
+  { id: "vercel", name: "Vercel Token Pass", aliases: VERCEL_ALIASES, envKeys: VERCEL_ENV_KEYS },
   { id: "ollama-cloud", name: "Ollama Cloud", aliases: OLLAMA_CLOUD_ALIASES, envKeys: OLLAMA_CLOUD_ENV_KEYS },
   { id: "github-copilot", name: "GitHub Copilot", aliases: COPILOT_ALIASES, envKeys: COPILOT_ENV_KEYS },
   { id: "github-copilot-addon", name: "Copilot Add-on", aliases: COPILOT_ALIASES, envKeys: COPILOT_ENV_KEYS },
@@ -1887,7 +1969,11 @@ export async function checkProviderUsage(
     }
   }
 
-  const secret = spec.id === "command-code" ? resolveCommandCodeCredential(resolved) : resolved.value
+  const secret = spec.id === "command-code"
+    ? resolveCommandCodeCredential(resolved)
+    : spec.id === "vercel"
+      ? resolveVercelCredential(resolved)
+      : resolved.value
   if (!secret) {
     return finishError(false, "not configured")
   }
@@ -1929,6 +2015,9 @@ export async function checkProviderUsage(
       case "openrouter":
         windows = await fetchOpenRouterCredits(secret, fetchImpl)
         break
+      case "vercel":
+        windows = await fetchVercelUsage(secret, fetchImpl)
+        break
       case "github-copilot":
         windows = await fetchCopilotUsage(secret, false, fetchImpl)
         break
@@ -1967,11 +2056,11 @@ function summarize(name: string, windows: UsageWindow[]): string {
   const first = windows[0]
   if (!first) return `${name} — no data`
   if (first.valueLabel) {
-    if (first.resetsAt) return `${name} — ${first.valueLabel} · resets ${formatResetDuration(first.resetsAt)}`
+    if (first.resetsAt) return `${name} — ${first.valueLabel} · ${formatResetDuration(first.resetsAt)}`
     return `${name} — ${first.valueLabel}`
   }
   if (first.percent != null) {
-    const suffix = first.resetsAt ? ` · resets ${formatResetDuration(first.resetsAt)}` : ""
+    const suffix = first.resetsAt ? ` · ${formatResetDuration(first.resetsAt)}` : ""
     return `${name} — ${first.percent.toFixed(0)}%${suffix}`
   }
   return name

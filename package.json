@@ -1,7 +1,7 @@
 {
   "name": "opencode-usage-stat",
-  "version": "2.7.0",
-  "description": "Opencode V2 plugin: real-time token/cache/performance stats, 19 provider usage integrations, and polished HTML usage dashboards",
+  "version": "2.8.0",
+  "description": "Opencode V2 plugin: real-time token/cache/performance stats, 20 provider usage integrations, and polished HTML usage dashboards",
   "type": "module",
   "main": "./dist/server.js",
   "types": "./dist/server.d.ts",

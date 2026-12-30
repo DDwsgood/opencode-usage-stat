@@ -67,6 +67,7 @@ const PROVIDER_COLORS: Record<string, RGBA> = {
   "minimax-coding-plan": RGBA.fromInts(255, 100, 140, 255),
   "minimax-cn-coding-plan": RGBA.fromInts(230, 90, 130, 255),
   openrouter: RGBA.fromInts(150, 120, 255, 255),
+  vercel: RGBA.fromInts(230, 230, 230, 255),
   "ollama-cloud": RGBA.fromInts(160, 168, 178, 255),
   "github-copilot": RGBA.fromInts(110, 150, 235, 255),
   "github-copilot-addon": RGBA.fromInts(130, 165, 250, 255),
@@ -464,13 +465,13 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
                                 contentWidth(),
                                 label,
                                 percentSuffix(),
-                                reset ? ` · ${t("providerResets")} ${reset}` : "",
+                                reset ? ` · ${reset}` : "",
                                 reset ? ` · ${reset}` : "",
                               )
                             }
                             // Dollar pools render "Monthly: [bar] N% left" plus a
-                            // second line "[credits]$/[allowance]$ · resets <duration>";
-                            // other windows keep " · resets <duration>" inline.
+                            // second line "[credits]$/[allowance]$ · <duration>";
+                            // other windows keep " · <duration>" inline.
                             const poolCredits = isDollarPool
                               ? (displayMode() === "remaining"
                                 ? dollarPoolRemaining(win.valueLabel)
@@ -482,7 +483,7 @@ export function ProviderUsageBlocks(props: ProviderUsageBlocksProps): JSX.Elemen
                             const poolReset = () => {
                               const reset = resetText()
                               if (!reset) return ""
-                              const text = ` · ${t("providerResets")} ${reset}`
+                              const text = ` · ${reset}`
                               const room = contentWidth() - visualWidth(poolLine())
                               return visualWidth(text) <= room ? text : ""
                             }

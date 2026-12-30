@@ -163,6 +163,88 @@ export function readSecureProviderJson(providerId: string): Record<string, unkno
   return null
 }
 
+function stripJsonComments(input: string): string {
+  let out = ""
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i]
+    const next = input[i + 1]
+    if (inString) {
+      out += char
+      if (escaped) escaped = false
+      else if (char === "\\") escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      out += char
+      continue
+    }
+    if (char === "/" && next === "/") {
+      while (i < input.length && input[i] !== "\n") i++
+      continue
+    }
+    if (char === "/" && next === "*") {
+      i += 2
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++
+      i++
+      continue
+    }
+    out += char
+  }
+  return out
+}
+
+/** OpenCode config files that may carry a provider's `options.apiKey`. */
+export function openCodeConfigPaths(): string[] {
+  const paths: string[] = []
+  const explicit = process.env.OPENCODE_CONFIG?.trim()
+  if (explicit) paths.push(explicit)
+  try {
+    let dir = process.cwd()
+    for (let i = 0; i < 10 && dir; i++) {
+      paths.push(
+        join(dir, "opencode.json"),
+        join(dir, "opencode.jsonc"),
+        join(dir, ".opencode", "opencode.json"),
+        join(dir, ".opencode", "opencode.jsonc"),
+      )
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  } catch { /* ignore */ }
+  paths.push(
+    join(getConfigHome(), "opencode", "opencode.json"),
+    join(getConfigHome(), "opencode", "opencode.jsonc"),
+  )
+  return [...new Set(paths)]
+}
+
+/** Read `provider.<id>.options.apiKey` from OpenCode config files (read-only). */
+export function readOpenCodeProviderApiKey(providerId: string): string | null {
+  for (const file of openCodeConfigPaths()) {
+    try {
+      if (!existsSync(file)) continue
+      const raw = readFileSync(file, "utf8")
+      const parsed = JSON.parse(stripJsonComments(raw))
+      if (!parsed || typeof parsed !== "object") continue
+      const providers = (parsed as Record<string, unknown>).provider
+      if (!providers || typeof providers !== "object") continue
+      const provider = (providers as Record<string, unknown>)[providerId]
+      if (!provider || typeof provider !== "object") continue
+      const options = (provider as Record<string, unknown>).options
+      if (!options || typeof options !== "object") continue
+      const opts = options as Record<string, unknown>
+      const value = opts.apiKey ?? opts.api_key ?? opts.key
+      if (typeof value === "string" && value.trim()) return value.trim()
+    } catch { /* ignore unreadable/malformed config */ }
+  }
+  return null
+}
+
 export interface DevinCredentials {
   apiKey: string | null
   apiServerUrl: string | null

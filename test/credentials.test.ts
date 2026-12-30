@@ -1,6 +1,9 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { parseEnvFile, parseCredentialValue, credentialDatabasePath } from "../src/credentials.js"
+import { parseEnvFile, parseCredentialValue, credentialDatabasePath, readOpenCodeProviderApiKey } from "../src/credentials.js"
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 test("parseEnvFile handles quotes and comments", () => {
   const parsed = parseEnvFile(
@@ -95,6 +98,28 @@ test("parseCredentialValue coerces string expiry and normalizes epoch seconds to
   const bad = parseCredentialValue({ access: "a", expires: "soon", refresh: "" })
   assert.equal(bad?.expires, undefined)
   assert.equal(bad?.refresh, undefined)
+})
+
+test("readOpenCodeProviderApiKey reads provider options from jsonc config", () => {
+  const dir = mkdtempSync(join(tmpdir(), "usage-stat-config-"))
+  const file = join(dir, "opencode.json")
+  writeFileSync(file, `{
+    // comment with "quotes"
+    "provider": {
+      "vercel": {
+        "options": { "apiKey": "vck_test_key" }
+      }
+    }
+  }`)
+  const prev = process.env.OPENCODE_CONFIG
+  try {
+    process.env.OPENCODE_CONFIG = file
+    assert.equal(readOpenCodeProviderApiKey("vercel"), "vck_test_key")
+    assert.equal(readOpenCodeProviderApiKey("missing"), null)
+  } finally {
+    if (prev === undefined) delete process.env.OPENCODE_CONFIG
+    else process.env.OPENCODE_CONFIG = prev
+  }
 })
 
 // ── DB path resolution (pure; never opens a database) ──
